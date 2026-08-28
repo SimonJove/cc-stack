@@ -109,7 +109,10 @@ _cc_live_keys_sorted(){ _cc_live_keys | LC_ALL=C sort -u; }
 # The library is binary, but a leaked fixture path is stored inside it as literal bytes, so
 # `grep -a` finds one without this watchdog having to know a single thing about the schema —
 # which is the point: §24 must stay independent of the facade it is watching.
-_cc_live_db_tmp(){ grep -ac '/var/folders/\|/tmp/' "$CC_LIVE_DIR/cc-state.db" 2>/dev/null || echo 0; }
+# `grep -c` prints its 0 AND exits 1, so a `|| echo 0` fallback leg answers TWICE ("0\n0") on the
+# healthy path and the caller's $(( )) below dies with a syntax error on every clean run. Substitute
+# once, default the EMPTY case (file missing / unreadable) instead of chaining on rc.
+_cc_live_db_tmp(){ _n="$(grep -ac '/var/folders/\|/tmp/' "$CC_LIVE_DIR/cc-state.db" 2>/dev/null)"; echo "${_n:-0}"; }
 _cc_live_tmp_rows(){ echo $(( $(_cc_live_keys | grep -cE ' (/private)?(/var/folders/|/tmp/)' || true) + $(_cc_live_db_tmp) )); }
 # Layer 1's own integrity: count overrides that no longer point into the sandbox. Defined as a
 # function on purpose — bash 3.2 mis-parses a `case` pattern's `)` inside a `$( )` substitution.
@@ -2115,11 +2118,22 @@ eq "F11 and it says so instead of silently"    "$(printf '%s' "$B22" | grep -c '
 env HOME="$H22" bash "$CC/install.sh" --yes --dir "$H22/two/cc-stack" >/dev/null 2>&1
 eq "F11 re-running the same dir adds no dup"   "$(grep -cF 'two/cc-stack/worktree.zsh' "$H22/.zshrc" 2>/dev/null)" "1"
 eq "F8 installed CLAUDE.md carries the path"   "$(grep -c '~/.config/cc-stack/gwt-done' "$H22/.claude/CLAUDE.md" 2>/dev/null)" "1"
+eq "Codex AGENTS.md installs one managed block" "$(grep -c 'cc-stack:begin' "$H22/.codex/AGENTS.md" 2>/dev/null)" "1"
+eq "Codex rules teach the explicit dispatcher" "$(grep -c 'cc-dispatch.sh wt-claude' "$H22/.codex/AGENTS.md" 2>/dev/null)" "1"
+eq "Codex rules reject the Claude-only hook path" "$(grep -c 'does not fire for commands run by Codex' "$H22/.codex/AGENTS.md" 2>/dev/null)" "1"
+# codex-rules.md is the single source of that block and the ONLY cc-stack rules a Codex main
+# session ever sees — there is no second document to fall back on, so the four traps a dispatching
+# parent can walk into must all survive the trip into the installed file.
+eq "Codex rules demand the gitignore first"  "$(grep -c 'root `.gitignore`' "$H22/.codex/AGENTS.md" 2>/dev/null)" "1"
+eq "Codex rules carry the plan-mode override" "$(grep -c 'CC_WT_PERMISSION_MODE=plan' "$H22/.codex/AGENTS.md" 2>/dev/null)" "1"
+eq "Codex rules say the target is not theirs" "$(grep -c 'gwt-merge` / `gwt-collect`' "$H22/.codex/AGENTS.md" 2>/dev/null)" "1"
+eq "Codex rules say cmux-only, no-op outside" "$(grep -c 'cmux-only' "$H22/.codex/AGENTS.md" 2>/dev/null)" "1"
+eq "Codex rules explain the unowned-tab warn" "$(grep -c 'recorded no parent for that tab' "$H22/.codex/AGENTS.md" 2>/dev/null)" "1"
 # F15: bak() used to fire before the three python blocks decided whether anything changes, so every
 # re-run of an installer README sells as "idempotent, re-runnable" grew one more generation of
 # ~/.zshrc.bak.* / settings.json.bak.* / CLAUDE.md.bak.*.
 H15="$I22/home15"; mkdir -p "$H15"
-nb(){ ls -1 "$H15"/.zshrc.bak.* "$H15"/.claude/settings.json.bak.* "$H15"/.claude/CLAUDE.md.bak.* 2>/dev/null | wc -l | tr -d ' '; }
+nb(){ ls -1 "$H15"/.zshrc.bak.* "$H15"/.claude/settings.json.bak.* "$H15"/.claude/CLAUDE.md.bak.* "$H15"/.codex/AGENTS.md.bak.* 2>/dev/null | wc -l | tr -d ' '; }
 env HOME="$H15" bash "$CC/install.sh" --yes --dir "$H15/cc" >/dev/null 2>&1
 eq "F15 fresh install backs up nothing"        "$(nb)" "0"
 sleep 1                                        # the .bak suffix has 1s resolution
@@ -2139,6 +2153,15 @@ eq "F15 the live file was really rewritten"    "$(grep -c 'cc-notify' "$H15/.cla
 sleep 1
 env HOME="$H15" bash "$CC/install.sh" --yes --dry-run --dir "$H15/cc" >/dev/null 2>&1
 eq "F15 dry-run writes no backup either"       "$(nb)" "1"
+# Codex managed-block updates preserve unrelated user instructions and back up only on a real write.
+HC15="$I22/home-codex15"; mkdir -p "$HC15/.codex"
+printf 'user rule\n' > "$HC15/.codex/AGENTS.md"
+env HOME="$HC15" bash "$CC/install.sh" --yes --dir "$HC15/cc" >/dev/null 2>&1
+eq "Codex install preserves existing instructions" "$(grep -c '^user rule$' "$HC15/.codex/AGENTS.md")" "1"
+eq "Codex append backs up the pre-state" "$(grep -l '^user rule$' "$HC15"/.codex/AGENTS.md.bak.* 2>/dev/null | wc -l | tr -d ' ')" "1"
+sleep 1
+env HOME="$HC15" bash "$CC/install.sh" --yes --dir "$HC15/cc" >/dev/null 2>&1
+eq "Codex no-op rerun adds no backup" "$(ls -1 "$HC15"/.codex/AGENTS.md.bak.* 2>/dev/null | wc -l | tr -d ' ')" "1"
 # F8: claude-rules.md is the single source of the ~/.claude/CLAUDE.md managed block, and a sub-task
 # reads it as often as the working agreement — so it must teach the same deterministic form §19
 # guards for cc-dispatch.sh clause 4: a bare gwt-done is a zsh function that does not exist in the
@@ -3588,9 +3611,8 @@ eq "third-session refusal says not a worktree" "$(echo "$CO" | grep -c 'not a wo
 eq "third-session refusal closes nothing"      "$(grep -c 'CLOSE|' "$CC_FAKE_LOG")" "0"
 
 # — item A: the board row has NO suuid (pre-ledger child) → resolution falls back to opened-tabs —
-TF18P=$(mktemp -u); PW18="$(cn18 "$(mktemp -d)")"; PWD18="$PW18/.claude/worktrees/wtP"; mkdir -p "$PWD18"
+TF18P=$(mktemp -u); TB18P=$(mktemp -u); PW18="$(cn18 "$(mktemp -d)")"; PWD18="$PW18/.claude/worktrees/wtP"; mkdir -p "$PWD18"
 printf '2026-01-01 00:00:01\tfeat/P\tsurface:101\t%s\tsurface:9\tpre-ledger child\tmain\tuuid=u9:provider=anthropic:pm=auto\n' "$PWD18" | st_seed tasks "$TB18P.db"
-TB18P=$(mktemp -u)
 printf '%s\t%s\t%s\tu9\t2026-01-01 00:00:00\n' "$UA" "$UP" "$PWD18" | st_seed tabs "$TB18P.db"
 plc18(){ ( cd "$R18" && env PATH="$CF:$OP18" CC_STATE_DB="$TB18P.db" CC_TASKS_FILE="${2:-$TF18P}" CC_TABS_FILE="$TB18P" \
     CC_CMUX_SESSIONS="$ST18" CC_CALLER_SURFACE_UUID="$UP" CLAUDECODE=1 \
@@ -3645,17 +3667,21 @@ eq "un-done restores the protection" "$(tt18 "$DOTH")" "1"
 # from the very command line being gated. A fake `ps` on the PATH shim drives both chains.
 cat > "$CF/ps" <<'PS'
 #!/usr/bin/env bash
-# fake ps: answers `-o ppid= -p N` / `-o comm= -p N` from $CC_FAKE_PSMAP ("pid ppid comm" lines).
+# fake ps: answers `-o ppid= -p N` / `-o comm= -p N` from $CC_FAKE_PSMAP ("pid ppid comm" lines),
+# and `eww -p N` from $CC_FAKE_PSENV (one flat "pid … VAR=value VAR=value" line per pid) — the
+# environment read that lets a dispatch recover its caller out of an env-filtering agent.
 # A pid that is not in the map is the REAL process the walk starts from — it enters the synthetic
 # chain at its first row.
-want=""; pid=""
+want=""; pid=""; envdump=""
 while [ $# -gt 0 ]; do
   case "$1" in
     -o) case "$2" in ppid*) want=ppid ;; comm*) want=comm ;; esac; shift 2 ;;
     -p) pid="${2:-}"; shift 2 ;;
+    eww) envdump=1; shift ;;
     *)  shift ;;
   esac
 done
+if [ -n "$envdump" ]; then awk -v p="$pid" '$1==p{print; exit}' "$CC_FAKE_PSENV" 2>/dev/null; exit 0; fi
 row="$(awk -v p="$pid" '$1==p{print; exit}' "$CC_FAKE_PSMAP" 2>/dev/null)"
 if [ -z "$row" ]; then
   if [ "$want" = ppid ]; then awk 'NR==1{print $1}' "$CC_FAKE_PSMAP" 2>/dev/null; else echo "/bin/bash"; fi
@@ -3690,6 +3716,21 @@ CO="$( ( cd "$R18" && env -u CLAUDECODE PATH="$CF:$OP18" CC_STATE_DB="$DB_18" CC
       bash "$CC/cc-dispatch.sh" close "$WA" ) 2>&1 )"
 eq "human shell still refused a self-close" "$(echo "$CO" | grep -c 'no automated self-close')" "1"
 eq "self refusal closed nothing"            "$(grep -c 'CLOSE|' "$CC_FAKE_LOG")" "0"
+# — a Codex main session is an agent too: same gate, same refusals. The chain is probed live, not
+#   assumed: `bash → codex-code-mode-host → codex` is the real shape when Codex runs a command in
+#   code mode, so the walk must survive a non-matching link in the middle (it did not have to
+#   before — claude execs the command shell directly).
+printf '90001 90002 /bin/bash\n90002 90003 /opt/homebrew/bin/codex\n90003 1 /sbin/launchd\n' > "$CF/ps.codex"
+printf '90001 90002 /bin/bash\n90002 90003 /opt/homebrew/Caskroom/codex/0.150.1/bin/codex-code-mode-host\n90003 90004 /opt/homebrew/bin/codex\n90004 1 /sbin/launchd\n' > "$CF/ps.codexhost"
+: > "$CC_FAKE_LOG"
+CO="$(anc18 codex "$WB")"; crc=$?
+eq "codex ancestry cannot spoof human"   "$crc" "1"
+eq "codex spoof closes nothing"          "$(grep -c 'CLOSE|' "$CC_FAKE_LOG")" "0"
+eq "codex refusal names the owner"       "$(echo "$CO" | grep -c "dispatched by $UO")" "1"
+: > "$CC_FAKE_LOG"
+CO="$(anc18 codexhost "$WB")"; crc=$?
+eq "code-mode host chain still an agent"  "$crc" "1"
+eq "code-mode host closes nothing"        "$(grep -c 'CLOSE|' "$CC_FAKE_LOG")" "0"
 
 # — dispatch records BOTH stable identities on the board row AND a row in the opened-tabs ledger —
 FH18=$(mktemp -d); mkdir -p "$FH18/.config"; cp -R "$CC" "$FH18/.config/cc-stack"
@@ -3720,6 +3761,36 @@ eq "ledger session matches the board" "$(CC_STATE_DB="$TB18D.db" CC_TABS_FILE="$
 # a statement about how many rows are on disk
 eq "board and ledger both kept (no dedupe)" "$(CC_STATE_DB="$TB18D.db" CC_TASKS_FILE="$TF18D" "$CC/cc-state" dump tasks | awk -F'\t' -v d="$DD" '$4==d{c++} END{print c+0}')+$(CC_STATE_DB="$TB18D.db" CC_TABS_FILE="$TB18D" "$CC/cc-state" dump tabs | awk -F'\t' -v d="$DD" '$3==d{c++} END{print c+0}')" "1+1"
 rm -f "${TMPDIR:-/tmp}/cc-cmux-tabs/$(printf '%s' "$DD" | shasum -a 1 | cut -d' ' -f1)" 2>/dev/null
+# — an agent whose shell tool FILTERS the environment leaves the dispatcher with no
+#   $CMUX_SURFACE_ID at all (Codex ships shell_environment_policy inherit="core", whose core set is
+#   HOME/LOGNAME/PATH/SHELL/USER/TMPDIR/TZ/LC_ALL — every CMUX_* var is dropped). Recording no
+#   parent is silent and permanent: `close` then reads the tab as human-opened forever. The agent
+#   PROCESS still has the variable, so the dispatch reads it from there.
+ed18(){ # $1 = psmap fixture, $2 = psenv fixture (or ""), $3 = dir, $4 = brief  → stderr only
+  # -u, not just "we did not set it": `env FOO=1 cmd` KEEPS the rest of the caller's environment,
+  # and this suite runs inside a cmux agent tab — leaving $CMUX_SURFACE_ID inherited made the
+  # dispatcher answer from the REAL session and never reach the fallback under test (the first run
+  # of these four recorded this very session's surface uuid instead of the fixture's).
+  env -u CMUX_SURFACE_ID -u CMUX_WORKSPACE_ID -u CC_CALLER_SURFACE_UUID \
+    HOME="$FH18" PATH="$CF:$OP18" CC_STATE_DB="$TB18D.db" CC_TASKS_FILE="$TF18D" CC_TABS_FILE="$TB18D" \
+    CC_CMUX_SESSIONS="$ST18" CC_SEND_FAILLOG="$CF/fail" CC_SEND_VERIFY_SEC=0.1 CC_LAUNCH_FILE="$CF/launch" \
+    CC_FAKE_PSMAP="$CF/$1" CC_FAKE_PSENV="${2:+$CF/$2}" \
+    bash "$CC/cc-dispatch.sh" surface "$3" "$4" 2>&1 >/dev/null; }
+la18e(){ CC_STATE_DB="$TB18D.db" CC_TASKS_FILE="$TF18D" "$CC/cc-state" task-get "$1" | awk -F'\t' '{print $8}'; }
+printf '90002 ?? Ss 0:00.10 codex CMUX_WORKSPACE_ID=workspace:1 CMUX_SURFACE_ID=%s PATH=/usr/bin\n' "$UP" > "$CF/psenv.codex"
+ED="$(cn18 "$(mktemp -d)")"; : > "$CC_FAKE_LOG"
+EW="$(ed18 ps.codex psenv.codex "$ED" "filtered-env brief")"
+eq "filtered env recovers the caller uuid" "$(la18e "$ED" | grep -c "csuuid=$UP")" "1"
+eq "recovered caller owns the ledger row"  "$(CC_STATE_DB="$TB18D.db" CC_TABS_FILE="$TB18D" "$CC/cc-state" tab-owner "99999999-7777-7777-7777-$(printf '%012d' "$(grep -oE 'NEWSURF\|surface:[0-9]+' "$CC_FAKE_LOG" | tail -1 | cut -d: -f2)")")" "$UP"
+eq "a recovered caller warns about nothing" "$(printf '%s' "$EW" | grep -c 'records NO parent')" "0"
+# …and when there is nothing to recover (a human shell, or an agent that really has no surface),
+#   the dispatch says so instead of degrading in silence
+ED2="$(cn18 "$(mktemp -d)")"; : > "$CC_FAKE_LOG"
+EW2="$(ed18 ps.human "" "$ED2" "unowned brief")"
+eq "unrecoverable caller warns loudly"   "$(printf '%s' "$EW2" | grep -c 'records NO parent')" "1"
+eq "unowned dispatch records no csuuid"  "$(la18e "$ED2" | grep -c 'csuuid=')" "0"
+eq "unowned dispatch still opened a tab" "$(grep -c 'NEWSURF|' "$CC_FAKE_LOG")" "1"
+for _d in "$ED" "$ED2"; do rm -f "${TMPDIR:-/tmp}/cc-cmux-tabs/$(printf '%s' "$_d" | shasum -a 1 | cut -d' ' -f1)" 2>/dev/null; done
 # …and a workspace open (gwt-new / gwt-adopt path) lands in the same ledger
 WSD="$(cn18 "$(mktemp -d)")"
 : > "$CC_FAKE_LOG"

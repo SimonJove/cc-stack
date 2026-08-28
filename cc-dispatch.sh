@@ -645,6 +645,47 @@ _cc_commit_gate_auto(){ # $1 = the directory a tab is being opened for
   esac
 }
 
+# ── Who is driving this process? ────────────────────────────────────────────────────────────────
+# WHY ANCESTRY AND NOT AN ENV VAR (gate review 2026-08-16): the close gate decides who may close
+# someone else's sub-task tab, and any env-based discriminator is strip-able from the very command
+# line being gated — `env -u CLAUDECODE cc-dispatch.sh close <other-childs-dir>` was live-verified
+# to demote enforcement to a printed note and really close the tab. The PPID chain is not writable
+# from the command line. ONE walk, used by both callers below.
+_cc_agent_pid(){ # → pid of the nearest AGENT ancestor on stdout; rc 1 = a human shell is driving
+  _p=$$; _d=0
+  while [ "$_d" -lt 12 ]; do
+    _pp="$(ps -o ppid= -p "$_p" 2>/dev/null | tr -d '[:space:]')"
+    case "$_pp" in ''|*[!0-9]*) return 1 ;; esac      # chain broken/unreadable → treat as human
+    [ "$_pp" -le 1 ] && return 1                      # reached init: a login shell, no agent
+    _cm="$(ps -o comm= -p "$_pp" 2>/dev/null)"        # full executable path on darwin
+    case "${_cm##*/}" in
+      claude|claude-*|claude.*|codex|codex-*|codex.*) printf '%s' "$_pp"; return 0 ;;
+    esac
+    _p="$_pp"; _d=$((_d+1))
+  done
+  return 1
+}
+_cc_agent_env(){ # $1 = env var name → its value in the nearest agent ancestor's environment, or ""
+  # WHY THIS EXISTS: an agent whose shell tool FILTERS the environment leaves this process without
+  # $CMUX_SURFACE_ID / $CMUX_WORKSPACE_ID — Codex ships `shell_environment_policy.inherit = "core"`
+  # (the default), whose core set is HOME/LOGNAME/PATH/SHELL/USER/TMPDIR/TZ/LC_ALL only, so every
+  # CMUX_* var is dropped before a dispatch command ever runs. Silently that costs THREE things:
+  # the board row records no parent (→ `close` later refuses the tab as human-opened), the tab
+  # opens in the FOCUSED workspace instead of the caller's, and the sub-task's brief loses its
+  # backchannel line entirely. The agent PROCESS still has the variables — cmux exported them into
+  # it — so read them from there instead of guessing (a WRONG parent is worse than none: see
+  # docs/known-issues.md 「merge target 被记成兄弟分支」).
+  _n="${1:-}"; [ -n "$_n" ] || return 0
+  _ap="$(_cc_agent_pid)" || return 0
+  [ -n "$_ap" ] || return 0
+  # values we ask for (a uuid, a workspace ref) never contain a space, so the flat `ps eww` dump
+  # splits cleanly; the caller still validates the shape before recording anything.
+  ps eww -p "$_ap" 2>/dev/null | tr ' ' '\n' | sed -n "s/^${_n}=//p" | head -1
+}
+_cc_ident_field(){ # $1 = `cmux identify` json, $2 = a field of its .caller → the value, or ""
+  printf '%s' "${1:-}" | python3 -c 'import json,sys; print((json.load(sys.stdin).get("caller") or {}).get(sys.argv[1],""))' "${2:-}" 2>/dev/null
+}
+
 case "${1:-}" in
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -799,10 +840,26 @@ fi
 # caller_surface ref below stays what it always was: a backchannel address, not an identity.
 # CC_CALLER_SURFACE_UUID overrides it (tests; a caller that knows better).
 csuuid="${CC_CALLER_SURFACE_UUID:-${CMUX_SURFACE_ID:-}}"
+# Env-filtering agent (Codex's shell_environment_policy) → recover the identity from the agent
+# process itself rather than dispatching an unowned tab. See _cc_agent_env.
+[ -n "$csuuid" ] || csuuid="$(_cc_agent_env CMUX_SURFACE_ID)"
 case "$csuuid" in *[!0-9A-Fa-f-]*) csuuid="" ;; esac
+[ -n "$csuuid" ] || echo "⚠ no \$CMUX_SURFACE_ID and none recoverable from the calling agent: this dispatch records NO parent, so cc-dispatch.sh close will refuse this tab until gwt-done marks it ready" >&2
 ident="$(cmux identify 2>/dev/null)"
-caller_surface="$(printf '%s' "$ident" | python3 -c 'import json,sys; print((json.load(sys.stdin).get("caller") or {}).get("surface_ref",""))' 2>/dev/null)"
-caller_ws="$(printf '%s' "$ident" | python3 -c 'import json,sys; print((json.load(sys.stdin).get("caller") or {}).get("workspace_ref",""))' 2>/dev/null)"
+caller_surface="$(_cc_ident_field "$ident" surface_ref)"
+caller_ws="$(_cc_ident_field "$ident" workspace_ref)"
+# `cmux identify` resolves .caller out of ITS OWN environment (probed 2026-08-28: $CMUX_WORKSPACE_ID
+# is the var that decides it — with only SURFACE/PANE/TAB it answers "caller": null). A filtered
+# environment therefore costs the target workspace AND the backchannel address; hand the recovered
+# value back to cmux and ask again instead of opening the tab into whatever happens to be focused.
+if [ -z "$caller_surface" ] && [ -z "$caller_ws" ]; then
+  _cws="$(_cc_agent_env CMUX_WORKSPACE_ID)"
+  if [ -n "$_cws" ]; then
+    ident="$(CMUX_WORKSPACE_ID="$_cws" cmux identify 2>/dev/null)"
+    caller_surface="$(_cc_ident_field "$ident" surface_ref)"
+    caller_ws="$(_cc_ident_field "$ident" workspace_ref)"
+  fi
+fi
 
 # Open the new surface (tab): in the caller's workspace, background, no focus steal. Short retry to ride out hiccups.
 # --id-format both makes new-surface print the STABLE surface uuid next to the short ref
@@ -1133,23 +1190,11 @@ command -v cmux >/dev/null 2>&1 && cmux ping >/dev/null 2>&1 || {
 ccb_canon(){ CDPATH= cd -- "$1" >/dev/null 2>&1 && pwd -P; }
 _ccuc(){ printf '%s' "${1:-}" | tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'; }
 _cc_automated(){ # rc 0 = an AGENT is driving this call, rc 1 = a human shell is
-  # WHY ANCESTRY AND NOT AN ENV VAR (gate review 2026-08-16): the check gates who may close
-  # someone else's sub-task tab, and any env-based discriminator is strip-able from the very
-  # command line being gated — `env -u CLAUDECODE cc-dispatch.sh close <other-childs-dir>` was
-  # live-verified to demote enforcement to a printed note and really close the tab. The PPID
-  # chain is not writable from the command line. $CLAUDECODE stays a FAST-PATH HINT only: set =>
-  # certainly an agent; unset decides nothing and we walk.
+  # The walk itself is _cc_agent_pid (defined once, above the subcommand case — the dispatch path
+  # needs the same answer to recover the caller's identity). $CLAUDECODE stays a FAST-PATH HINT
+  # only: set => certainly an agent; unset decides nothing and we walk.
   case "${CLAUDECODE:-}" in "") ;; *) return 0 ;; esac
-  _p=$$; _d=0
-  while [ "$_d" -lt 12 ]; do
-    _pp="$(ps -o ppid= -p "$_p" 2>/dev/null | tr -d '[:space:]')"
-    case "$_pp" in ''|*[!0-9]*) return 1 ;; esac      # chain broken/unreadable → treat as human
-    [ "$_pp" -le 1 ] && return 1                      # reached init: a login shell, no agent
-    _cm="$(ps -o comm= -p "$_pp" 2>/dev/null)"        # full executable path on darwin
-    case "${_cm##*/}" in claude|claude-*|claude.*) return 0 ;; esac
-    _p="$_pp"; _d=$((_d+1))
-  done
-  return 1
+  _cc_agent_pid >/dev/null
 }
 _cc_repo_of(){ # $1 = a worktree dir (which may already be GONE) → its MAIN repo root
   # _cc_gitroot, not `git -C … --git-common-dir` + cd: for a MAIN checkout git answers with a

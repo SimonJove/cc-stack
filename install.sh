@@ -310,6 +310,39 @@ os.replace(tmp,cmd); print("  ✓",act)
 PY
 fi
 
+# ── 5b. Global AGENTS.md rules for Codex main sessions ──
+say "▸ 5b. global Codex AGENTS.md rules"
+CAMD="$HOME/.codex/AGENTS.md"; CRULES="$CC/codex-rules.md"
+if [ ! -f "$CRULES" ]; then say "  ✗ codex-rules.md missing, skipping"; else
+  mkdir -p "$HOME/.codex"
+  CC_CMD="$CAMD" CC_RULES="$CRULES" CC_TS="$ts" CC_DRY="$DRY" python3 - <<'PY'
+import os,shutil,sys,re,tempfile
+cmd=os.environ["CC_CMD"];rules=os.environ["CC_RULES"];dry=os.environ.get("CC_DRY","")
+TS=os.environ.get("CC_TS","");HM=os.environ.get("HOME","")
+def tilde(q): return "~"+q[len(HM):] if HM and q.startswith(HM+"/") else q
+def bak(q):
+    if not os.path.exists(q): return
+    if dry: print("  [dry-run] back up "+tilde(q)); return
+    b=q+".bak."+TS
+    try: shutil.copy2(q,b); print("  backed up → "+tilde(b))
+    except Exception as e: print("  ⚠ backup failed ("+str(e)+"), changing anyway")
+B="<!-- cc-stack:begin (managed by install.sh; content comes from ~/.config/cc-stack/codex-rules.md, don't edit this block by hand) -->"
+E="<!-- cc-stack:end -->"
+body=open(rules,encoding="utf-8").read().rstrip("\n"); block=B+"\n"+body+"\n"+E+"\n"
+try: cur=open(cmd,encoding="utf-8").read()
+except Exception: cur=""
+if B in cur and E in cur: new=re.sub(re.escape(B)+r".*?"+re.escape(E)+r"\n?",block,cur,count=1,flags=re.S); act="updated managed block"
+elif cur.strip(): new=cur.rstrip("\n")+"\n\n"+block; act="appended managed block (kept existing content)"
+else: new=block; act="created AGENTS.md"
+if new==cur: print("  ✓ already up to date"); sys.exit(0)
+bak(cmd)
+if dry: print("  [dry-run]",act); sys.exit(0)
+fd,tmp=tempfile.mkstemp(dir=os.path.dirname(cmd) or ".",prefix=".AGENTS.cc.")
+with os.fdopen(fd,"w",encoding="utf-8") as f: f.write(new)
+os.replace(tmp,cmd); print("  ✓",act)
+PY
+fi
+
 # ── 6. cmux.json (optional, --cmux) ──
 say "▸ 6. cmux.json (workflow config)"
 if [ -z "$CMUX" ]; then
@@ -353,5 +386,5 @@ fi
 say ""
 say "✅ install complete: $(tilde "$DEST")"
 say "   • new terminals load gwt-* automatically; for the current one: source $CCT/worktree.zsh"
-say "   • hooks/CLAUDE.md take effect in NEWLY started claude sessions"
+say "   • hooks/CLAUDE.md and Codex AGENTS.md take effect in NEWLY started agent sessions"
 say "   • self-test: gwt-test    cheatsheet: gwt-help"
