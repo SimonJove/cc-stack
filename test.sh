@@ -2129,6 +2129,22 @@ eq "Codex rules carry the plan-mode override" "$(grep -c 'CC_WT_PERMISSION_MODE=
 eq "Codex rules say the target is not theirs" "$(grep -c 'gwt-merge` / `gwt-collect`' "$H22/.codex/AGENTS.md" 2>/dev/null)" "1"
 eq "Codex rules say cmux-only, no-op outside" "$(grep -c 'cmux-only' "$H22/.codex/AGENTS.md" 2>/dev/null)" "1"
 eq "Codex rules explain the unowned-tab warn" "$(grep -c 'recorded no parent for that tab' "$H22/.codex/AGENTS.md" 2>/dev/null)" "1"
+# TWO rule files, ONE system. The seven invariants below are stated in both today, and an edit that
+# lands in one only is silent drift: the Codex parent and the Claude sub-task then hold different
+# contracts for the same machine. It already happened on the very first pass — `gwt-done` was in
+# claude-rules twice and in codex-rules ZERO times, while cc-dispatch's own warning told the reader
+# to go look it up. Pin the PAIRS, not the wording: each file may phrase it its own way.
+both22(){ # $1 = grep -E pattern, $2 = what the invariant is
+  # capture the VALUE — `grep -c` prints its 0 AND exits 1, so a `|| echo 0` leg would answer twice
+  _a="$(grep -cE "$1" "$H22/.claude/CLAUDE.md" 2>/dev/null)"; _b="$(grep -cE "$1" "$H22/.codex/AGENTS.md" 2>/dev/null)"
+  eq "both rule sets carry $2" "$([ "${_a:-0}" -gt 0 ] && echo y || echo n)$([ "${_b:-0}" -gt 0 ] && echo y || echo n)" "yy"; }
+both22 'main`/`master'         "the trunk ban"
+both22 'cc-dispatch\.sh close' "the one sanctioned close path"
+both22 '\.gitignore'           "the gitignore precondition"
+both22 'gwt-done'              "how a branch is marked ready"
+both22 'gwt-merge'             "who decides the merge target"
+both22 'cmux-only'             "the outside-cmux no-op"
+both22 'short id|short ref'    "the short-ref ban"
 # F15: bak() used to fire before the three python blocks decided whether anything changes, so every
 # re-run of an installer README sells as "idempotent, re-runnable" grew one more generation of
 # ~/.zshrc.bak.* / settings.json.bak.* / CLAUDE.md.bak.*.

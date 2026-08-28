@@ -14,3 +14,6 @@ manage worktrees while dispatched child worktrees continue to run Claude Code.
   counter says zero failures.
 - Changes to installed rules or hooks take effect only after `install.sh` is rerun and a new agent
   session starts.
+- This file is the single source of the repository's own rules; the root `CLAUDE.md` is a thin
+  pointer that imports it, so a Claude session and a Codex session read the same thing. Put repo
+  guidance here, never in the pointer.

@@ -58,8 +58,7 @@ cd ~/Desktop/cc-stack && ./install.sh                                     # guid
 3. Make `~/.zshrc` load `worktree.zsh` + `aliases.zsh`
 4. Add the Claude Code hooks to `~/.claude/settings.json`: the PostToolUse tab hook (opens the tab on `git worktree add`) and the `cc-hooks.sh status` hook on `UserPromptSubmit`/`Stop`/`Notification` (agent-state tracking; also strips any stale hook registrations left by older installs — `cc-notify`, `cc-worktree-cmux-hook.sh`, and the two retired PreToolUse text gates `block-unsafe-close.sh` / `block-worktree-commit.sh`, whose files are deleted from the install dir too). **Nothing is registered on PreToolUse any more.**
 4b. Mount the **commit gate** (`hooks/git-pre-commit.sh` → `.git/hooks/pre-commit`) on the install dir and, when different, the clone you ran the installer from. Every other repo gets it automatically the first time cc-stack opens a tab for a worktree in it
-5. Add the worktree rules to `~/.claude/CLAUDE.md` (a managed block, sourced from `claude-rules.md`)
-5b. Add the Codex main-session orchestration rules to `~/.codex/AGENTS.md` (a managed block, sourced from `codex-rules.md`)
+5. Add the worktree rules to every managed agent's global instructions file — one table, one managed block each: `~/.claude/CLAUDE.md` (from `claude-rules.md`) and `~/.codex/AGENTS.md` (from `codex-rules.md`). Your own content around the block is kept; a backup is written only when the block really changes
 6. cmux.json workflow settings (optional, `--cmux`; deep-merged, your config is backed up)
 
 **Options**: `--dir <path>`, `--repo <url>`, `--yes` (non-interactive), `--dry-run` (preview only), `--cmux`.
@@ -391,7 +390,8 @@ cc-trust.sh                  # pre-authorize/revoke trust for a dir (edits ~/.cl
 hooks/git-pre-commit.sh      # THE commit gate: git's own pre-commit hook. Mounted per REPO into .git/hooks (shared by every linked worktree) by cc-dispatch.sh surface/workspace and by install.sh step 4b. Blocks a commit made inside .claude/worktrees/ or .worktrees/ unless the parent granted it (touch <worktree>/.commit-authorized — one grant, one commit, consumed on use); the primary checkout is untouched. A pre-commit that was already there is preserved as pre-commit.cc-stack-orig and still runs; core.hooksPath is never set (it would silently disable the project's own hooks) and a repo that uses one is refused, loudly. `cc-dispatch.sh commit-gate unmount <dir>` reverses it. `--no-verify` bypasses it by design — this stops a slip, it is not a security boundary
 claude-rules.md              # single source of the global CLAUDE.md worktree rules (install syncs it into the managed block)
 codex-rules.md               # compact Codex-main rules; install syncs them into the managed block in ~/.codex/AGENTS.md
-AGENTS.md                    # repository-local guidance for developing cc-stack with Codex
+AGENTS.md                    # repository-local guidance for developing cc-stack — the single source, read by every agent
+CLAUDE.md                    # thin pointer that imports AGENTS.md, so a Claude session gets the same repo rules Codex does
 install.sh                   # one-command install/repair (idempotent/backs up; --dry-run / --cmux)
 config/cmux.json             # workflow cmux config (minimalMode + workspace/tab nav keys); applied via install.sh --cmux
 test.sh                      # smoke test (gwt-test calls it)

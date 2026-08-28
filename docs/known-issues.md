@@ -657,3 +657,35 @@ except BrokenPipeError:
 **处置**：暂不改。这是父会话主动选择的执行形状（拆两段但不新开 tab），发生频率低，
 代价只是可见性而不是正确性；真要改的话，正确的形状是让 `gwt-merge` 接一个
 `--keep-row` 之类的显式意图，而不是猜。记在这里，免得下次当成 bug 追。
+
+## Codex 主会话派发时 `CMUX_*` 被 shell 策略剥掉（2026-08-28，feat/support-codex 收口）
+
+**现象**：Codex 当父会话派发的子任务 tab，① 自己关不掉——`cc-dispatch.sh close` 一律回
+「no dispatching parent recorded … treat it as human-opened」；② 子任务的 brief 里**整条回报
+通道说明消失**；③ tab 开进当前**聚焦**的 workspace 而不是调用方那个。三个症状看起来不相干。
+
+**根因**：Codex 的 `shell_environment_policy.inherit` 默认 `"core"`，core 集合只有
+`HOME/LOGNAME/PATH/SHELL/USER/TMPDIR/TZ/LC_ALL/__CF_USER_TEXT_ENCODING`，**不含任何 `CMUX_*`**。
+于是派发进程既没有 `$CMUX_SURFACE_ID`（→ 板行 `csuuid` 空 → 关闭门禁把这个 tab 当人类开的），
+也没有 `$CMUX_WORKSPACE_ID`。第三个后果不显然：**`cmux identify` 的 `.caller` 正是由
+`CMUX_WORKSPACE_ID` 决定的**（2026-08-28 实测：只给 `SURFACE_ID`/`PANE_ID`/`TAB_ID` 一律返回
+`"caller": null`），而 `caller_ws` 决定新 tab 开在哪、`caller_surface` 就是回报通道地址。
+
+注意 `include_only` 救不了：它是在 `inherit` **之后**做白名单过滤，加不回 core 没放进来的变量，
+写 `include_only = ["CMUX_*"]` 反而会把 `PATH` 一起滤掉。配置侧的真解只有 `inherit = "all"`。
+
+**处置（已修，产品侧）**：`_cc_agent_env` 沿关闭门禁那条**同一条 PPID 链**找到 agent 进程
+（`_cc_agent_pid`，claude/codex 名单全仓唯一一处），用 `ps eww` 读回它自己的 `CMUX_SURFACE_ID`
+/ `CMUX_WORKSPACE_ID`，再拿后者重问一次 `cmux identify`。读不到就**大声警告**，绝不猜——
+错的父会话比没有更糟（见本文件「merge target 被记成兄弟分支」）。
+
+**残余风险 / 给后来者**：
+- 兜底只在 **agent 进程自己有**这些变量时成立。codex 若不是从 cmux tab 里起的（远程、裸终端），
+  读回来还是空——那时警告是唯一正确的输出。
+- `ps eww` 只读得到**同一用户自己的**进程；换用户跑 agent 会静默退回警告路径。
+- 「Codex 默认剥掉 `CMUX_*`」这一条的证据是 codex 二进制里的 core 变量表 + `inherit` 枚举首项，
+  **尚未从真实 codex 会话实测**。一条命令就能钉死：在 codex 会话里跑
+  `env | grep -c CMUX_SURFACE_ID`（`0` = 成立；`1` = 兜底只是保险，不是必需）。
+- **别去「修」`install.sh` 里 managed-block marker 那处 `~/.config/cc-stack` 硬编码**（与本文件
+  P1 那条不是同一回事）：marker 是下次安装**据以找到这个块的键**，跟着 `--dir` 变就匹配不上
+  用户文件里已有的块，升级会**追加出第二个块**而不是替换。那里已有注释说明，别顺手清理。

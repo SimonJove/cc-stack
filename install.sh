@@ -278,70 +278,52 @@ else
   say "  note: --no-verify bypasses this by design; the gate stops a slip, it is not a security boundary"
 fi
 
-# ── 5. Global CLAUDE.md rules ──
-say "▸ 5. global CLAUDE.md rules"
-CMD="$HOME/.claude/CLAUDE.md"; RULES="$CC/claude-rules.md"
-if [ ! -f "$RULES" ]; then say "  ✗ claude-rules.md missing, skipping"; else
-  CC_CMD="$CMD" CC_RULES="$RULES" CC_TS="$ts" CC_DRY="$DRY" python3 - <<'PY'
+# ── 5. Global agent rules (one managed block per agent's global instructions file) ──
+# ONE mechanism, ONE table. Every agent whose global instructions cc-stack manages gets the same
+# semantics: replace our own block in place, keep everything the user wrote around it, and back up
+# only once we know the block really changes. Adding an agent is a ROW here, never a second copy of
+# the python — the first copy (Codex, 2026-08-27) was 26 lines differing in 5, and had already
+# dropped the comment explaining WHY bak() fires late. Rows are "<target>|<rules source>".
+say "▸ 5. global agent rules"
+for _row in \
+  "$HOME/.claude/CLAUDE.md|$CC/claude-rules.md" \
+  "$HOME/.codex/AGENTS.md|$CC/codex-rules.md"
+do
+  _tgt="${_row%%|*}"; _src="${_row#*|}"
+  say "  • $(tilde "$_tgt")"
+  if [ ! -f "$_src" ]; then say "    ✗ $(basename "$_src") missing, skipping"; continue; fi
+  mkdir -p "$(dirname "$_tgt")"
+  CC_CMD="$_tgt" CC_RULES="$_src" CC_TS="$ts" CC_DRY="$DRY" python3 - <<'PY'
 import os,shutil,sys,re,tempfile
 cmd=os.environ["CC_CMD"];rules=os.environ["CC_RULES"];dry=os.environ.get("CC_DRY","")
 TS=os.environ.get("CC_TS","");HM=os.environ.get("HOME","")
 def tilde(q): return "~"+q[len(HM):] if HM and q.startswith(HM+"/") else q
 def bak(q):                        # backup happens only once we know the managed block really changes
     if not os.path.exists(q): return
-    if dry: print("  [dry-run] back up "+tilde(q)); return
+    if dry: print("    [dry-run] back up "+tilde(q)); return
     b=q+".bak."+TS
-    try: shutil.copy2(q,b); print("  backed up → "+tilde(b))
-    except Exception as e: print("  ⚠ backup failed ("+str(e)+"), changing anyway")
-B="<!-- cc-stack:begin (managed by install.sh; content comes from ~/.config/cc-stack/claude-rules.md, don't edit this block by hand) -->"
+    try: shutil.copy2(q,b); print("    backed up → "+tilde(b))
+    except Exception as e: print("    ⚠ backup failed ("+str(e)+"), changing anyway")
+# The marker names ~/.config/cc-stack/<rules file> even when --dir installed elsewhere, ON PURPOSE:
+# it is the KEY this block is found by on the next run. Deriving it from the real install dir would
+# stop matching the block already sitting in a user's file, and the update would append a SECOND
+# copy instead of replacing the first. Basename only, so one line serves every row of the table.
+B="<!-- cc-stack:begin (managed by install.sh; content comes from ~/.config/cc-stack/"+os.path.basename(rules)+", don't edit this block by hand) -->"
 E="<!-- cc-stack:end -->"
 body=open(rules,encoding="utf-8").read().rstrip("\n"); block=B+"\n"+body+"\n"+E+"\n"
 try: cur=open(cmd,encoding="utf-8").read()
 except Exception: cur=""
 if B in cur and E in cur: new=re.sub(re.escape(B)+r".*?"+re.escape(E)+r"\n?",block,cur,count=1,flags=re.S); act="updated managed block"
 elif cur.strip(): new=cur.rstrip("\n")+"\n\n"+block; act="appended managed block (kept existing content)"
-else: new=block; act="created CLAUDE.md"
-if new==cur: print("  ✓ already up to date"); sys.exit(0)
+else: new=block; act="created "+os.path.basename(cmd)
+if new==cur: print("    ✓ already up to date"); sys.exit(0)
 bak(cmd)
-if dry: print("  [dry-run]",act); sys.exit(0)
-fd,tmp=tempfile.mkstemp(dir=os.path.dirname(cmd) or ".",prefix=".CLAUDE.cc.")
+if dry: print("    [dry-run]",act); sys.exit(0)
+fd,tmp=tempfile.mkstemp(dir=os.path.dirname(cmd) or ".",prefix="."+os.path.basename(cmd)+".cc.")
 with os.fdopen(fd,"w",encoding="utf-8") as f: f.write(new)
-os.replace(tmp,cmd); print("  ✓",act)
+os.replace(tmp,cmd); print("    ✓",act)
 PY
-fi
-
-# ── 5b. Global AGENTS.md rules for Codex main sessions ──
-say "▸ 5b. global Codex AGENTS.md rules"
-CAMD="$HOME/.codex/AGENTS.md"; CRULES="$CC/codex-rules.md"
-if [ ! -f "$CRULES" ]; then say "  ✗ codex-rules.md missing, skipping"; else
-  mkdir -p "$HOME/.codex"
-  CC_CMD="$CAMD" CC_RULES="$CRULES" CC_TS="$ts" CC_DRY="$DRY" python3 - <<'PY'
-import os,shutil,sys,re,tempfile
-cmd=os.environ["CC_CMD"];rules=os.environ["CC_RULES"];dry=os.environ.get("CC_DRY","")
-TS=os.environ.get("CC_TS","");HM=os.environ.get("HOME","")
-def tilde(q): return "~"+q[len(HM):] if HM and q.startswith(HM+"/") else q
-def bak(q):
-    if not os.path.exists(q): return
-    if dry: print("  [dry-run] back up "+tilde(q)); return
-    b=q+".bak."+TS
-    try: shutil.copy2(q,b); print("  backed up → "+tilde(b))
-    except Exception as e: print("  ⚠ backup failed ("+str(e)+"), changing anyway")
-B="<!-- cc-stack:begin (managed by install.sh; content comes from ~/.config/cc-stack/codex-rules.md, don't edit this block by hand) -->"
-E="<!-- cc-stack:end -->"
-body=open(rules,encoding="utf-8").read().rstrip("\n"); block=B+"\n"+body+"\n"+E+"\n"
-try: cur=open(cmd,encoding="utf-8").read()
-except Exception: cur=""
-if B in cur and E in cur: new=re.sub(re.escape(B)+r".*?"+re.escape(E)+r"\n?",block,cur,count=1,flags=re.S); act="updated managed block"
-elif cur.strip(): new=cur.rstrip("\n")+"\n\n"+block; act="appended managed block (kept existing content)"
-else: new=block; act="created AGENTS.md"
-if new==cur: print("  ✓ already up to date"); sys.exit(0)
-bak(cmd)
-if dry: print("  [dry-run]",act); sys.exit(0)
-fd,tmp=tempfile.mkstemp(dir=os.path.dirname(cmd) or ".",prefix=".AGENTS.cc.")
-with os.fdopen(fd,"w",encoding="utf-8") as f: f.write(new)
-os.replace(tmp,cmd); print("  ✓",act)
-PY
-fi
+done
 
 # ── 6. cmux.json (optional, --cmux) ──
 say "▸ 6. cmux.json (workflow config)"
@@ -386,5 +368,5 @@ fi
 say ""
 say "✅ install complete: $(tilde "$DEST")"
 say "   • new terminals load gwt-* automatically; for the current one: source $CCT/worktree.zsh"
-say "   • hooks/CLAUDE.md and Codex AGENTS.md take effect in NEWLY started agent sessions"
+say "   • hooks and the global agent rules take effect in NEWLY started agent sessions"
 say "   • self-test: gwt-test    cheatsheet: gwt-help"

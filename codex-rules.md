@@ -29,6 +29,10 @@ sub-task, use cc-stack's explicit dispatcher:
   user's explicit `gwt-merge` / `gwt-collect`.
 - Close a cc-stack tab only through `~/.config/cc-stack/cc-dispatch.sh close <worktree-dir>` or
   `gwt-rm <name> --close`; never address a cmux surface by a guessed short ref or numeric index.
+  A LIVE sub-task's tab is closable by its dispatching parent only. Once the sub-task has reported
+  back and run `gwt-done` — which marks its branch ready, green on `gwt-tree` — that tab is
+  collectible by any automated caller, which is what makes campaign cleanup possible after the
+  dispatching session is gone. Parent and primary-checkout tabs stay the human's in the cmux UI.
 - cc-stack is cmux-only: outside cmux (a remote SSH shell, a bare terminal) the whole tab-opening
   chain is an automatic no-op, so say that instead of reporting a dispatch that did not happen.
 - A dispatch that prints `⚠ no $CMUX_SURFACE_ID …` recorded no parent for that tab: cc-stack could
