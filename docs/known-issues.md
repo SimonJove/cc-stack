@@ -679,13 +679,29 @@ except BrokenPipeError:
 / `CMUX_WORKSPACE_ID`，再拿后者重问一次 `cmux identify`。读不到就**大声警告**，绝不猜——
 错的父会话比没有更糟（见本文件「merge target 被记成兄弟分支」）。
 
+**实测（2026-08-29，codex-cli 0.150.1，零模型开销，用 `codex sandbox` 子命令直接跑命令）**：
+
+| 路径 | codex 进程自己有 `CMUX_*` | 它派生的命令里有 |
+|---|---|---|
+| 真二进制 + 默认 `inherit="core"` | ✅ 35 个 | ❌ **0**（只剩 `HOME/LANG/LOGNAME/PATH/SHELL/TMPDIR/USER` + `[…set]` 注入的） |
+| 真二进制 + `inherit="all"` | ✅ 35 个 | ✅ **35**（配置侧确实能修，代价是全环境下放） |
+| 经 cmux shim 的 `codex exec` / `sandbox` | ❌ **被 wrapper 抹掉** | ❌ 0 |
+
+**兜底的端到端验证**：在真 codex 进程派生的命令里（自身 `CMUX_*` 为 0、`$CMUX_SURFACE_ID` unset），
+`_cc_agent_pid` 找到了 codex 进程，`_cc_agent_env` 读回的两个值与外面的真实值**逐字相同**。
+
 **残余风险 / 给后来者**：
-- 兜底只在 **agent 进程自己有**这些变量时成立。codex 若不是从 cmux tab 里起的（远程、裸终端），
-  读回来还是空——那时警告是唯一正确的输出。
+- **沙箱路径下兜底不工作，但这不重要**：codex 默认沙箱（`restricted fs + restricted network`）里
+  `/bin/ps` 是 `Operation not permitted`，链走不了——**而同一个沙箱里 cmux 的 unix socket 也是
+  `Operation not permitted`**，也就是说沙箱里根本开不了 tab，派发在第一步就死了。真实派发必然跑在
+  升级/`danger-full-access` 路径上（`~/.codex/rules/default.rules` 里那条 `wt-claude` 的 allow 就是
+  干这个的），那条路径上 `ps` 和 cmux 都正常，兜底成立。排查时先确认命令没被沙箱住：
+  症状是 `Failed to connect to socket … (Operation not permitted)`。
+- **cmux 的 codex wrapper 会抹掉 `CMUX_*`**（`cmux-codex-wrapper` 的 `exec_real_codex_passthrough`）：
+  hooks 被禁用、不在 cmux 里、或者走的是**非 session 入口**（`exec` / `sandbox` / `review` / `login`…）
+  时都会走这条。那时 codex 进程自己就没有这些变量，兜底读回空 → 打警告，是正确行为。
+  交互式 codex 主会话（session 入口）不走这条，进程里有这些变量——这正是 cc-stack 面对的场景。
 - `ps eww` 只读得到**同一用户自己的**进程；换用户跑 agent 会静默退回警告路径。
-- 「Codex 默认剥掉 `CMUX_*`」这一条的证据是 codex 二进制里的 core 变量表 + `inherit` 枚举首项，
-  **尚未从真实 codex 会话实测**。一条命令就能钉死：在 codex 会话里跑
-  `env | grep -c CMUX_SURFACE_ID`（`0` = 成立；`1` = 兜底只是保险，不是必需）。
 - **别去「修」`install.sh` 里 managed-block marker 那处 `~/.config/cc-stack` 硬编码**（与本文件
   P1 那条不是同一回事）：marker 是下次安装**据以找到这个块的键**，跟着 `--dir` 变就匹配不上
   用户文件里已有的块，升级会**追加出第二个块**而不是替换。那里已有注释说明，别顺手清理。

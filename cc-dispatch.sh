@@ -668,8 +668,9 @@ _cc_agent_pid(){ # → pid of the nearest AGENT ancestor on stdout; rc 1 = a hum
 _cc_agent_env(){ # $1 = env var name → its value in the nearest agent ancestor's environment, or ""
   # WHY THIS EXISTS: an agent whose shell tool FILTERS the environment leaves this process without
   # $CMUX_SURFACE_ID / $CMUX_WORKSPACE_ID — Codex ships `shell_environment_policy.inherit = "core"`
-  # (the default), whose core set is HOME/LOGNAME/PATH/SHELL/USER/TMPDIR/TZ/LC_ALL only, so every
-  # CMUX_* var is dropped before a dispatch command ever runs. Silently that costs THREE things:
+  # (the default). MEASURED 2026-08-29, not inferred: a command it runs gets exactly
+  # HOME/LANG/LOGNAME/PATH/SHELL/TMPDIR/USER plus whatever [shell_environment_policy.set] adds —
+  # 35 CMUX_* vars in the caller's shell, 0 in the command. Silently that costs THREE things:
   # the board row records no parent (→ `close` later refuses the tab as human-opened), the tab
   # opens in the FOCUSED workspace instead of the caller's, and the sub-task's brief loses its
   # backchannel line entirely. The agent PROCESS still has the variables — cmux exported them into

@@ -35,6 +35,10 @@ sub-task, use cc-stack's explicit dispatcher:
   dispatching session is gone. Parent and primary-checkout tabs stay the human's in the cmux UI.
 - cc-stack is cmux-only: outside cmux (a remote SSH shell, a bare terminal) the whole tab-opening
   chain is an automatic no-op, so say that instead of reporting a dispatch that did not happen.
+- A dispatch needs cmux's unix socket, which your default sandbox denies. `Failed to connect to
+  socket … (Operation not permitted)` means the command was sandboxed, not that cmux is down —
+  rerun it with the escalated permissions the dispatcher entry is approved for, and never work
+  around it by editing state files by hand.
 - A dispatch that prints `⚠ no $CMUX_SURFACE_ID …` recorded no parent for that tab: cc-stack could
   not read the caller's surface out of your process either. Report it — that tab has no
   backchannel and only the human can close it — instead of retrying.
