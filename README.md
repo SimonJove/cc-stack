@@ -247,7 +247,7 @@ gwt-rm <name> [--branch] [--close] [--force]
                                #   single destructive switch and covers the working tree and the branch alike
 gwt-prune                      # compact the task list (drop dead records + keep newest per dir)
 gwt-clean                      # git worktree prune + show current state
-gwt-provider <name>            # set AI provider for NEW sub-tasks: kimi|glm|anthropic (team mode either way; existing unchanged); no arg lists current + available
+gwt-provider <name>            # set AI provider/runner for NEW sub-tasks: kimi|glm|agy|anthropic (existing unchanged); no arg lists current + available
 gwt-help                       # command cheatsheet
 gwt-test                       # run the smoke test (self-check for regressions after editing cc-stack)
 ```
@@ -261,12 +261,13 @@ gwt-test                       # run the smoke test (self-check for regressions 
 When your main provider gets rate-limited mid-session, switch which provider cc-stack uses to start **new** sub-tasks. Already-running sub-tasks keep their launch-time provider (env is process-local), so nothing in flight is disturbed.
 
 ```
-gwt-provider               # show current provider + available (e.g. glm, kimi, anthropic)
-gwt-provider kimi           # NEW sub-tasks now start on the kimi provider
-gwt-provider anthropic      # back to default
+gwt-provider               # show current provider + available (e.g. glm, kimi, agy, anthropic)
+gwt-provider kimi          # NEW sub-tasks now start on the kimi provider
+gwt-provider agy           # NEW sub-tasks now start with Antigravity CLI (`agy --mode ... -i ...`)
+gwt-provider anthropic     # back to default
 ```
 
-Every sub-task still launches in **team mode** (`cmux claude-teams`) regardless of provider — `gwt-provider` only changes which AI backend answers; kimi / glm / anthropic are identical apart from the provider. This just rewrites `~/.config/cc-stack/launch`; the main session and any already-open sub-task tabs are untouched. For a one-off session on another provider, open a cmux tab and run `cld <provider>` directly.
+Claude providers (`kimi` / `glm` / `anthropic`) still launch in **team mode** (`cmux claude-teams`) — `gwt-provider` only changes which AI backend answers. Choosing **`agy`** launches new sub-tasks with the **Antigravity CLI** (`agy`) inside the same worktree/cmux workflow (skipping `~/.claude.json` pre-trust; mapping `CC_WT_PERMISSION_MODE` to `--mode auto|plan|accept-edits` / `--dangerously-skip-permissions`; tracking `working`/`idle` via `~/.gemini/config/hooks.json` → `cc-hooks.sh agy-status`; resuming via `agy --conversation <id>` or `agy --continue`; and instructing the sub-task to use `BypassSandbox: true` when calling `cc-dispatch.sh send` / `gwt-done` because cmux's Unix socket sits outside `agy`'s terminal sandbox). This just rewrites `~/.config/cc-stack/launch`; the main session and any already-open sub-task tabs are untouched. For a one-off session on another provider, open a cmux tab and run `cld <provider>` directly (or set `CC_WT_PROVIDER=agy` on a single dispatch).
 
 ---
 

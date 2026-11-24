@@ -3421,6 +3421,7 @@ eq "H3: all three launch sends opt out (source pin)"       "$(grep -c 'CC_SEND_Q
 # off, no shared corpus. mk29 sweeps the 120s dedup marker first — two runs on the same dir
 # within 120s would otherwise silently skip the second.
 FH29=$(mktemp -d); mkdir -p "$FH29/.config"; cp -R "$CC" "$FH29/.config/cc-stack"
+rm -f "$FH29/.config/cc-stack/launch"   # isolate from the host's live gwt-provider setting (e.g. agy)
 TSKV29=$(mktemp -u); TB29=$(mktemp -u); LF29=$(mktemp -u)
 mk29(){ : > "$CC_FAKE_LOG29"; rm -f "$CC_FAKE_LOG29.nscnt"; cp "$1" "$CC_FAKE_SCREEN29"
         unset CC_FAKE_ON_SEND CC_FAKE_TUI29 CC_FAKE_FLUSH_AT CC_FAKE_PINGDOWN CC_LAUNCH_FILE
@@ -3894,8 +3895,8 @@ PS
 chmod +x "$CF/ps"
 printf '90001 90002 -/bin/zsh\n90002 90003 /usr/bin/login\n90003 1 /sbin/launchd\n' > "$CF/ps.human"
 printf '90001 90002 /bin/bash\n90002 90003 /opt/homebrew/bin/claude\n90003 1 /sbin/launchd\n' > "$CF/ps.agent"
-anc18(){ # $1 = chain fixture, $2 = dir  →  runs the primitive with CLAUDECODE stripped
-  ( cd "$R18" && env -u CLAUDECODE PATH="$CF:$OP18" CC_STATE_DB="$DB_18" \
+anc18(){ # $1 = chain fixture, $2 = dir  →  runs the primitive with agent env hints stripped
+  ( cd "$R18" && env -u CLAUDECODE -u ANTIGRAVITY_AGENT PATH="$CF:$OP18" CC_STATE_DB="$DB_18" \
       CC_CMUX_SESSIONS="$ST18" CC_FAKE_PSMAP="$CF/ps.$1" CC_CALLER_SURFACE_UUID="$UP" \
       bash "$CC/cc-dispatch.sh" close "$2" ) 2>&1; }
 : > "$CC_FAKE_LOG"
@@ -3912,7 +3913,7 @@ eq "human shell still reports the owner"   "$(echo "$CO" | grep -c 'ownership ch
 CO="$(anc18 human "$R18")"
 eq "human shell still refused the primary checkout" "$(echo "$CO" | grep -c 'not a worktree checkout')" "1"
 : > "$CC_FAKE_LOG"
-CO="$( ( cd "$R18" && env -u CLAUDECODE PATH="$CF:$OP18" CC_STATE_DB="$DB_18" \
+CO="$( ( cd "$R18" && env -u CLAUDECODE -u ANTIGRAVITY_AGENT PATH="$CF:$OP18" CC_STATE_DB="$DB_18" \
       CC_CMUX_SESSIONS="$ST18" CC_FAKE_PSMAP="$CF/ps.human" CC_CALLER_SURFACE_UUID="$UA" \
       bash "$CC/cc-dispatch.sh" close "$WA" ) 2>&1 )"
 eq "human shell still refused a self-close" "$(echo "$CO" | grep -c 'no automated self-close')" "1"
@@ -5791,6 +5792,245 @@ eq "39 every concurrent write landed"   "$(c39 dump status | wc -l | tr -d ' ')"
 eq "39 ...exactly once each"            "$(c39 dump status | cut -f1 | sort -u | wc -l | tr -d ' ')" "24"
 eq "39 ...and no task row was lost"     "$(c39 dump tasks | wc -l | tr -d ' ')" "24"
 rm -rf "$S39" "$M39" "$MF39" "$MF39.keep" "$I39" "$J39" "$C39"
+
+echo ""
+echo "== 40. agy sub-task support (provider=agy, cc-send, agy-status, resume, close, install) =="
+A40=$(mktemp -d); A40="$(CDPATH= cd -- "$A40" && pwd -P)"
+DB_40="$A40/state.db"
+LF40="$A40/launch"; PD40="$A40/provs"; mkdir -p "$PD40"; : > "$PD40/kimi.sh"
+zprov40(){ zsh -c "source '$CC/worktree.zsh' >/dev/null 2>&1; CC_LAUNCH_FILE='$LF40' CC_LAUNCH_PROVDIR='$PD40' gwt-provider $1" 2>/dev/null; }
+zprov40 'agy' >/dev/null 2>&1
+eq "40 gwt-provider agy rc0 without agy.sh"  "$?" "0"
+eq "40 gwt-provider agy writes launch file"  "$(cat "$LF40")" "agy"
+eq "40 gwt-provider lists agy in available"  "$(zprov40 '' | grep '^available:' | grep -c 'agy')" "1"
+
+# Fake cmux + fake screen mimicking live-probed antigravity-cli 1.5.14 TUI
+FM40="$A40/bin"; mkdir -p "$FM40"
+export CC_FAKE_LOG="$A40/cmux.log"; export CC_FAKE_SCREEN="$A40/screen"
+cat > "$FM40/cmux" <<'CMUX40'
+#!/usr/bin/env bash
+case "$1" in
+  ping) exit 0 ;;
+  identify) echo '{ "caller": { "surface_ref": "surface:10", "pane_ref": "pane:1", "workspace_ref": "workspace:1" } }' ;;
+  restore-session) printf 'RESTORE-SESSION\n' >> "$CC_FAKE_LOG" ;;
+  list-workspaces) printf '* workspace:1  main\n' ;;
+  list-pane-surfaces) cat "${CC_FAKE_LIVE:-/dev/null}" 2>/dev/null ;;
+  new-surface)
+    n=$(cat "${CC_FAKE_LOG}.nscnt" 2>/dev/null || echo 400); n=$((n+1)); echo "$n" > "${CC_FAKE_LOG}.nscnt"
+    printf 'NEWSURF|surface:%s|%s\n' "$n" "$*" >> "$CC_FAKE_LOG"
+    printf 'OK surface:%s (AAAAAAAA-4040-4040-4040-%012d) pane:1 workspace:1\n' "$n" "$n" ;;
+  reorder-surface) printf 'REORDER|%s\n' "$*" >> "$CC_FAKE_LOG" ;;
+  send)
+    shift; printf 'SEND|%s\n' "$*" >> "$CC_FAKE_LOG"
+    # capture prompt file contents before surface deletes it on TUI confirm
+    pf_hit="$(printf '%s' "$*" | sed -n "s/.*cat '\([^']*\)'.*/\1/p")"
+    [ -n "$pf_hit" ] && [ -f "$pf_hit" ] && cp "$pf_hit" "${CC_FAKE_LOG}.prompt" 2>/dev/null
+    [ -n "${CC_FAKE_ON_SEND:-}" ] && cp "$CC_FAKE_ON_SEND" "$CC_FAKE_SCREEN" 2>/dev/null ;;
+  send-key) shift; printf 'KEY|%s\n' "$*" >> "$CC_FAKE_LOG" ;;
+  notify)   shift; printf 'NOTIFY|%s\n' "$*" >> "$CC_FAKE_LOG" ;;
+  close-surface) shift; printf 'CLOSE|%s\n' "$*" >> "$CC_FAKE_LOG" ;;
+  read-screen)
+    if [ -n "${CC_FAKE_CLEAR_AT:-}" ]; then
+      c=$(cat "${CC_FAKE_LOG}.rd" 2>/dev/null || echo 0); c=$((c+1)); echo "$c" > "${CC_FAKE_LOG}.rd"
+      [ "$c" -ge "$CC_FAKE_CLEAR_AT" ] && printf '>\n' > "$CC_FAKE_SCREEN"
+    fi
+    cat "$CC_FAKE_SCREEN" 2>/dev/null ;;
+esac
+exit 0
+CMUX40
+chmod +x "$FM40/cmux"
+OP40="$PATH"
+
+# 40a) surface with provider=agy: launches agy, skips --session-id & cc-trust, confirms TUI, calibrates on >
+REPO40="$A40/repo"; mkdir -p "$REPO40"
+( cd "$REPO40"; git init -q; git config user.email t@t; git config user.name t; git commit -q --allow-empty -m i
+  git worktree add -q .claude/worktrees/agy1 -b feat/agy1 >/dev/null 2>&1 )
+WT40="$(CDPATH= cd -- "$REPO40/.claude/worktrees/agy1" && pwd -P)"
+TCFG40="$A40/claude.json"; printf '{"projects":{}}\n' > "$TCFG40"
+FAIL40="$A40/fail.log"; : > "$FAIL40"; : > "$CC_FAKE_LOG"
+{ echo "RDY22"; echo "──────────"; echo ">"; echo "──────────"; echo "esc to cancel          auto · Gemini 4 Neon · high"; } > "$CC_FAKE_SCREEN"
+CSU40="BBBBBBBB-1111-2222-3333-444444444444"
+OUT40="$(env PATH="$FM40:$OP40" CC_STATE_DB="$DB_40" CC_TRUST_CFG_OVERRIDE="$TCFG40" \
+  CC_SEND_FAILLOG="$FAIL40" CC_SEND_VERIFY_SEC=0.1 CC_LAUNCH_FILE="$LF40" \
+  CC_WT_PERMISSION_MODE=plan CC_WT_MODEL='gemini-4-neon' CC_CALLER_SURFACE_UUID="$CSU40" \
+  bash "$CC/cc-dispatch.sh" surface "$WT40" "implement agy feature" 2>&1)"
+eq "40a surface agy exits 0"                 "$?" "0"
+eq "40a launches agy --mode plan -i"         "$(grep -cF -- 'agy --mode plan --model gemini-4-neon -i "$(cat ' "$CC_FAKE_LOG")" "1"
+eq "40a never passes --session-id to agy"    "$(grep -c -- '--session-id' "$CC_FAKE_LOG")" "0"
+eq "40a skips ~/.claude.json pre-trust"      "$(grep -cF "$WT40" "$TCFG40")" "0"
+eq "40a no failure or calibration crumb"     "$(wc -l < "$FAIL40" | tr -d ' ')" "0"
+eq "40a prompt teaches BypassSandbox send"   "$(grep -oF 'BypassSandbox: true' "$CC_FAKE_LOG.prompt" | wc -l | tr -d ' ')" "2"
+eq "40a prompt mentions AGENTS.md/GEMINI.md" "$(grep -cF 'AGENTS.md / GEMINI.md / CLAUDE.md' "$CC_FAKE_LOG.prompt")" "1"
+eq "40a prompt includes caller backchannel"  "$(grep -cF 'cc-dispatch.sh send surface:10' "$CC_FAKE_LOG.prompt")" "1"
+eq "40a board records provider=agy"          "$(CC_STATE_DB="$DB_40" "$CC/cc-state" task-get "$WT40" | awk -F'\t' '{print $8}')" \
+  "provider=agy:pm=plan:csuuid=$CSU40:suuid=AAAAAAAA-4040-4040-4040-000000000401:model=gemini-4-neon"
+
+# 40b) permission mode mappings: acceptEdits & bypassPermissions
+WT40B="$A40/wt-ae"; WT40C="$A40/wt-bp"; mkdir -p "$WT40B" "$WT40C"
+: > "$CC_FAKE_LOG"
+env PATH="$FM40:$OP40" CC_STATE_DB="$DB_40" CC_TRUST_CFG_OVERRIDE="$TCFG40" CC_SEND_FAILLOG="$FAIL40" \
+  CC_SEND_VERIFY_SEC=0.1 CC_WT_PROVIDER=agy CC_WT_PERMISSION_MODE=acceptEdits \
+  bash "$CC/cc-dispatch.sh" surface "$WT40B" "ae brief" >/dev/null 2>&1
+eq "40b acceptEdits → --mode accept-edits"   "$(grep -cF -- 'agy --mode accept-edits -i' "$CC_FAKE_LOG")" "1"
+: > "$CC_FAKE_LOG"
+env PATH="$FM40:$OP40" CC_STATE_DB="$DB_40" CC_TRUST_CFG_OVERRIDE="$TCFG40" CC_SEND_FAILLOG="$FAIL40" \
+  CC_SEND_VERIFY_SEC=0.1 CC_WT_PROVIDER=agy CC_WT_PERMISSION_MODE=bypassPermissions \
+  bash "$CC/cc-dispatch.sh" surface "$WT40C" "bp brief" >/dev/null 2>&1
+eq "40b bypassPermissions → --dangerously-skip-permissions" "$(grep -cF -- 'agy --mode auto --dangerously-skip-permissions -i' "$CC_FAKE_LOG")" "1"
+
+# 40c) cc-send targeting agy: empty box, idle mode placeholders, human draft hold, working fast-path, prose non-match
+: > "$CC_FAKE_LOG"; : > "$FAIL40"
+printf '──────────\n>\n──────────\n? for shortcuts   auto · Gemini 4 Neon · high\n' > "$CC_FAKE_SCREEN"
+S40="$(env PATH="$FM40:$OP40" CC_SEND_FAILLOG="$FAIL40" CC_SEND_VERIFY_SEC=0.1 bash "$CC/cc-dispatch.sh" send surface:401 "hello agy" 2>&1)"
+eq "40c empty agy box delivers"              "$(printf '%s' "$S40" | grep -c 'delivered to surface:401')" "1"
+eq "40c empty agy box zero breadcrumbs"      "$(wc -l < "$FAIL40" | tr -d ' ')" "0"
+# Live-probed 2026-11-23: idle agy renders mode hints inside the `>` box — must classify as empty, never hold forever
+for _ph40 in \
+  "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)" \
+  "Plan mode: research & plan only (shift+tab to cycle)" \
+  "Accept-edits mode: file edits auto-approved (shift+tab to cycle)"; do
+  : > "$CC_FAKE_LOG"; : > "$FAIL40"
+  printf '──────────\n> %s\n──────────\n? for shortcuts   auto · Gemini 4 Neon · high\n' "$_ph40" > "$CC_FAKE_SCREEN"
+  S40="$(env PATH="$FM40:$OP40" CC_SEND_FAILLOG="$FAIL40" CC_SEND_VERIFY_SEC=0.1 bash "$CC/cc-dispatch.sh" send surface:401 "past placeholder" 2>&1)"
+  eq "40c idle placeholder delivers (${_ph40%% mode:*})" "$(printf '%s' "$S40" | grep -c 'delivered to surface:401')" "1"
+done
+# A human draft starting with "Auto mode" (without the full hint) must still HOLD, never match placeholder
+: > "$CC_FAKE_LOG"; rm -f "$CC_FAKE_LOG.rd"
+printf '──────────\n> Auto mode is broken\n──────────\n? for shortcuts   auto · Gemini 4 Neon · high\n' > "$CC_FAKE_SCREEN"
+S40="$(env PATH="$FM40:$OP40" CC_SEND_FAILLOG="$FAIL40" CC_SEND_VERIFY_SEC=0.1 CC_FAKE_CLEAR_AT=2 bash "$CC/cc-dispatch.sh" send surface:401 "draft check" 2>&1)"
+eq "40c draft 'Auto mode is broken' holds (not placeholder)" "$([ "$(cat "$CC_FAKE_LOG.rd")" -ge 2 ] && echo yes || echo no)" "yes"
+# Trust dialog auto-confirm: agy's trust screen already shows "auto · <model>" on the bottom line;
+# surface must answer Enter on the trust prompt and NOT exit early before the real TUI appears.
+WT40T="$A40/wt-trust"; mkdir -p "$WT40T"
+: > "$CC_FAKE_LOG"; rm -f "$CC_FAKE_LOG.rd" "$CC_FAKE_LOG.ent" "$CC_FAKE_LOG.snd"
+printf 'RDY22\n' > "$CC_FAKE_SCREEN"
+cat > "$FM40/cmux-trust" <<'CMUX40T'
+#!/usr/bin/env bash
+case "$1" in
+  ping) exit 0 ;;
+  identify) echo '{ "caller": { "surface_ref": "surface:10", "pane_ref": "pane:1", "workspace_ref": "workspace:1" } }' ;;
+  new-surface) echo "OK surface:499 (AAAAAAAA-4040-4040-4040-000000000499) pane:1 workspace:1" ;;
+  reorder-surface) ;;
+  send)
+    shift; printf 'SEND|%s\n' "$*" >> "$CC_FAKE_LOG"
+    s=$(cat "${CC_FAKE_LOG}.snd" 2>/dev/null || echo 0); s=$((s+1)); echo "$s" > "${CC_FAKE_LOG}.snd"
+    # 1st send = RDY probe, 2nd send = agy launch cmd → agy starts up and shows its trust dialog
+    [ "$s" -ge 2 ] && printf 'Do you trust the contents of this project?\n> Yes, I trust this folder\n  No, exit\n                                    auto · Gemini 4 Neon · high\n' > "$CC_FAKE_SCREEN" ;;
+  send-key)
+    shift; printf 'KEY|%s\n' "$*" >> "$CC_FAKE_LOG"
+    case "$*" in *Enter*)
+      c=$(cat "${CC_FAKE_LOG}.ent" 2>/dev/null || echo 0); c=$((c+1)); echo "$c" > "${CC_FAKE_LOG}.ent"
+      # 1st Enter = RDY22, 2nd Enter = launch cmd, 3rd Enter = trust dialog confirm → live TUI appears
+      [ "$c" -ge 3 ] && printf '>\n? for shortcuts   auto · Gemini 4 Neon · high\n' > "$CC_FAKE_SCREEN"
+    ;; esac ;;
+  read-screen) cat "$CC_FAKE_SCREEN" 2>/dev/null ;;
+esac
+exit 0
+CMUX40T
+chmod +x "$FM40/cmux-trust"
+TFM40="$A40/tbin"; mkdir -p "$TFM40"; ln -sf "$FM40/cmux-trust" "$TFM40/cmux"
+env PATH="$TFM40:$OP40" CC_STATE_DB="$DB_40" CC_TRUST_CFG_OVERRIDE="$TCFG40" CC_SEND_FAILLOG="$FAIL40" \
+  CC_SEND_VERIFY_SEC=0.1 CC_WT_PROVIDER=agy bash "$CC/cc-dispatch.sh" surface "$WT40T" "trust probe" >/dev/null 2>&1
+eq "40c agy trust dialog answered with Enter" "$(cat "$CC_FAKE_LOG.ent" 2>/dev/null)" "3"
+: > "$CC_FAKE_LOG"; rm -f "$CC_FAKE_LOG.rd"
+printf '──────────\n> half typed draft\n──────────\nshift+tab   auto · Gemini 4 Neon · high\n' > "$CC_FAKE_SCREEN"
+S40="$(env PATH="$FM40:$OP40" CC_SEND_FAILLOG="$FAIL40" CC_SEND_VERIFY_SEC=0.1 CC_FAKE_CLEAR_AT=2 bash "$CC/cc-dispatch.sh" send surface:401 "wait for human" 2>&1)"
+eq "40c human draft in agy box holds then sends" "$(printf '%s' "$S40" | grep -c 'delivered to surface:401')" "1"
+eq "40c held at least one poll"              "$([ "$(cat "$CC_FAKE_LOG.rd")" -ge 2 ] && echo yes || echo no)" "yes"
+: > "$CC_FAKE_LOG"
+printf '⣻  Running command...\n──────────\n> queued stuff\n──────────\nesc to cancel          auto · Gemini 4 Neon · high\n' > "$CC_FAKE_SCREEN"
+S40="$(env PATH="$FM40:$OP40" CC_SEND_FAILLOG="$FAIL40" CC_SEND_VERIFY_SEC=0.1 bash "$CC/cc-dispatch.sh" send surface:401 "follow up" 2>&1)"
+eq "40c agy working bar → busy fast-path"    "$(printf '%s' "$S40" | grep -c 'queued — target working')" "1"
+: > "$CC_FAKE_LOG"; rm -f "$CC_FAKE_LOG.rd"
+printf 'esc to cancel the operation\n──────────\n> user typing\n──────────\n' > "$CC_FAKE_SCREEN"
+S40="$(env PATH="$FM40:$OP40" CC_SEND_FAILLOG="$FAIL40" CC_SEND_VERIFY_SEC=0.1 CC_FAKE_CLEAR_AT=2 bash "$CC/cc-dispatch.sh" send surface:401 "prose check" 2>&1)"
+eq "40c prose 'esc to cancel' does NOT fast-path" "$(printf '%s' "$S40" | grep -c 'queued')" "0"
+
+# 40d) cc-hooks.sh agy-status: PreInvocation→working, Stop→idle, always prints {}, fast-path when no board
+H40="$(printf '{"hookEventName":"PreInvocation","cwd":"%s","conversationId":"1234"}' "$WT40" | CC_STATE_DB="$DB_40" bash "$CC/cc-hooks.sh" agy-status 2>&1)"
+eq "40d agy-status PreInvocation prints {}"  "$H40" "{}"
+eq "40d agy-status PreInvocation → working"  "$(CC_STATE_DB="$DB_40" "$CC/cc-state" dump status | awk -F'\t' -v d="$WT40" '$1==d{print $2}')" "working"
+H40="$(printf '{"hookEventName":"Stop","cwd":"%s"}' "$WT40" | CC_STATE_DB="$DB_40" bash "$CC/cc-hooks.sh" agy-status 2>&1)"
+eq "40d agy-status Stop prints {}"           "$H40" "{}"
+eq "40d agy-status Stop → idle"              "$(CC_STATE_DB="$DB_40" "$CC/cc-state" dump status | awk -F'\t' -v d="$WT40" '$1==d{print $2}')" "idle"
+H40="$(printf '{"hookEventName":"PreInvocation","cwd":"%s"}' "$A40/unregistered" | CC_STATE_DB="$DB_40" bash "$CC/cc-hooks.sh" agy-status 2>&1)"
+eq "40d unregistered dir no-op still prints {}" "$H40" "{}"
+eq "40d unregistered dir writes nothing"     "$(CC_STATE_DB="$DB_40" "$CC/cc-state" dump status | grep -cF "$A40/unregistered")" "0"
+# No-board fast-path: zero python3 starts
+NP40="$A40/nopy"; mkdir -p "$NP40"; ln -s /usr/bin/env "$NP40/env" 2>/dev/null || true
+printf '#!/bin/sh\necho PY_RAN >&2; exit 99\n' > "$NP40/python3"; chmod +x "$NP40/python3"
+H40="$(printf '{"hookEventName":"PreInvocation","cwd":"%s"}' "$WT40" | env PATH="$NP40:$OP40" CC_STATE_DB="$A40/nonexistent/none.db" bash "$CC/cc-hooks.sh" agy-status 2>&1)"
+eq "40d no-board fast-path skips python3"    "$H40" "{}"
+
+# 40e) resume with provider=agy: native restore (no warn), --conversation <id> from agy store, --continue fallback
+DB_40R="$A40/res.db"
+R40A="$A40/res-native"; R40B="$A40/res-conv"; R40C="$A40/res-cont"
+mkdir -p "$R40A" "$R40B" "$R40C"
+AGYS_CID="55555555-5555-5555-5555-555555555555"
+AGYS_LIVE_SURF="66666666-6666-6666-6666-666666666666"
+AGYS_DEAD_SURF="77777777-7777-7777-7777-777777777777"
+printf '2026-01-01 00:00:01\tfeat/AN\tsurface:1\t%s\tsurface:10\tnative agy\tmain\tprovider=agy:pm=auto\n' "$R40A" | st_seed tasks "$DB_40R"
+printf '2026-01-01 00:00:02\tfeat/AC\tsurface:2\t%s\tsurface:10\tconv agy\tmain\tprovider=agy:pm=plan:model=gemini-4-neon\n' "$R40B" | st_append tasks "$DB_40R"
+printf '2026-01-01 00:00:03\tfeat/AK\tsurface:3\t%s\tsurface:10\tcont agy\tmain\tprovider=agy:pm=acceptEdits\n' "$R40C" | st_append tasks "$DB_40R"
+python3 - "$AGYS_LIVE_SURF" "$R40A" "$AGYS_CID" "$AGYS_DEAD_SURF" "$R40B" > "$A40/agy-store.json" <<'PY'
+import json, sys
+ls, ra, cid, ds, rb = sys.argv[1:6]
+json.dump({
+  "sessions": {
+    "11111111-aaaa-bbbb-cccc-111111111111": {"surfaceId": ls, "cwd": ra, "updatedAt": 100},
+    cid: {"surfaceId": ds, "cwd": rb, "updatedAt": 200},
+  },
+  "version": 1,
+}, sys.stdout)
+PY
+printf '* surface:77\t%s\tnative agy\n' "$AGYS_LIVE_SURF" > "$A40/live40"
+: > "$CC_FAKE_LOG"
+{ echo "RDY22"; echo ">"; echo "esc to cancel          auto · Gemini 4 Neon · high"; } > "$CC_FAKE_SCREEN"
+ROUT40="$(env PATH="$FM40:$OP40" CC_STATE_DB="$DB_40R" CC_CMUX_SESSIONS="$A40/empty-claude.json" \
+  CC_CMUX_AGY_SESSIONS="$A40/agy-store.json" CC_RESUME_SETTLE=0 CC_SEND_VERIFY_SEC=0.1 \
+  CC_SEND_FAILLOG="$FAIL40" CC_FAKE_LIVE="$A40/live40" bash "$CC/cc-dispatch.sh" resume --all 2>&1)"
+eq "40e resume agy exits 0"                  "$?" "0"
+eq "40e native agy restore has no provider-blind warn" "$(printf '%s' "$ROUT40" | grep -c 'provider-blind')" "0"
+eq "40e native agy row ref refreshed"        "$(CC_STATE_DB="$DB_40R" "$CC/cc-state" task-get "$R40A" | awk -F'\t' '{print $3}')" "surface:77"
+eq "40e reopen agy uses --conversation <id>" "$(grep -cF -- "agy --conversation $AGYS_CID --mode plan --model gemini-4-neon" "$CC_FAKE_LOG")" "1"
+eq "40e reopen agy falls back to --continue" "$(grep -cF -- "agy --continue --mode accept-edits" "$CC_FAKE_LOG")" "1"
+eq "40e agy never degrades to bare ccteam"   "$(grep -cE '^SEND\|.* ccteam$' "$CC_FAKE_LOG")" "0"
+
+# 40f) close: _cc_automated recognizes `antigravity` binary in PPID chain (even with env stripped)
+PS40="$A40/psbin"; mkdir -p "$PS40"
+cat > "$PS40/ps" <<'PS40SH'
+#!/usr/bin/env bash
+case "$*" in
+  *"-o ppid="*) echo "99999" ;;
+  *"-o comm="*) echo "/opt/homebrew/Caskroom/antigravity-cli/1.5.14/antigravity" ;;
+esac
+PS40SH
+chmod +x "$PS40/ps"
+printf '* surface:401\tAAAAAAAA-4040-4040-4040-000000000401\tagy1\n' > "$A40/live40c"
+: > "$CC_FAKE_LOG"
+COUT40="$(env -u CLAUDECODE -u ANTIGRAVITY_AGENT PATH="$PS40:$FM40:$OP40" CC_STATE_DB="$DB_40" \
+  CC_CMUX_SESSIONS="$A40/empty-claude.json" CC_CALLER_SURFACE_UUID="CCCCCCCC-9999-9999-9999-999999999999" \
+  CC_FAKE_LIVE="$A40/live40c" bash "$CC/cc-dispatch.sh" close "$WT40" 2>&1)"; CRC40=$?
+eq "40f antigravity PPID enforced (non-owner refused)" "$CRC40" "1"
+eq "40f refusal cites parent ownership"      "$(printf '%s' "$COUT40" | grep -c 'closable by ITS OWN parent only')" "1"
+eq "40f tab was NOT closed"                  "$(grep -c 'CLOSE|' "$CC_FAKE_LOG")" "0"
+
+# 40g) install.sh step 4c registers ~/.gemini/config/hooks.json idempotently & preserves existing keys
+IH40="$A40/home40"; mkdir -p "$IH40/.gemini/config"
+printf '{"other-hook":{"Stop":[{"type":"command","command":"echo keep"}]}}\n' > "$IH40/.gemini/config/hooks.json"
+env HOME="$IH40" bash "$CC/install.sh" --yes --dry-run --dir "$IH40/cc" >/dev/null 2>&1
+eq "40g dry-run does not modify hooks.json"  "$(grep -c 'cc-stack-status' "$IH40/.gemini/config/hooks.json")" "0"
+env HOME="$IH40" bash "$CC/install.sh" --yes --dir "$IH40/cc" >/dev/null 2>&1
+eq "40g install adds cc-stack-status"        "$(grep -c 'cc-stack-status' "$IH40/.gemini/config/hooks.json")" "1"
+eq "40g install preserves other-hook"        "$(grep -c 'other-hook' "$IH40/.gemini/config/hooks.json")" "1"
+eq "40g install backs up pre-existing file"  "$(ls -1 "$IH40/.gemini/config/hooks.json.bak."* 2>/dev/null | wc -l | tr -d ' ')" "1"
+sleep 1
+env HOME="$IH40" bash "$CC/install.sh" --yes --dir "$IH40/cc" >/dev/null 2>&1
+eq "40g idempotent re-run makes no extra bak" "$(ls -1 "$IH40/.gemini/config/hooks.json.bak."* 2>/dev/null | wc -l | tr -d ' ')" "1"
+
+rm -rf "$A40"
+unset CC_FAKE_LOG CC_FAKE_SCREEN
+cc_sandbox_ledgers
 
 echo "== syntax =="
 for s in "$CC"/*.sh "$CC"/hooks/*.sh; do bash -n "$s" && : || { echo "  ✗ syntax $s"; fail=$((fail+1)); }; done

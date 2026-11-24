@@ -563,7 +563,7 @@ cc-stack · worktree sub-task commands
                                          RECORDED stable surface uuid — never a short ref, which drifts)
   gwt-prune                              compact the task list (drop dead records + keep newest per dir)
   gwt-clean                              git worktree prune + show current state
-  gwt-provider <name>                    set which AI provider starts NEW sub-tasks: gwt-provider kimi|glm|anthropic (existing sub-tasks unchanged); no arg shows current + available
+  gwt-provider <name>                    set which AI provider starts NEW sub-tasks: gwt-provider kimi|glm|agy|anthropic (existing sub-tasks unchanged); no arg shows current + available
 Note: telling the main Claude to "open a worktree / spin off a sub-task" auto-triggers the hook to open a parallel tab;
       sub-tasks default to auto mode (investigate, then edit — no approval gate; prefix CC_WT_PERMISSION_MODE=plan to
       force the old plan gate); commit/merge/cleanup all require human authorization.
@@ -729,10 +729,11 @@ gwt-clean() {
   echo "  (delete one with: gwt-rm <name> [--branch])"
 }
 
-# gwt-provider [kimi|glm|anthropic|default] — choose which AI provider starts NEW worktree sub-tasks.
+# gwt-provider [kimi|glm|agy|anthropic|default] — choose which AI provider/runner starts NEW worktree sub-tasks.
 #   Provider env is process-local, so this only affects sub-tasks spawned AFTER the change; already-running
 #   sub-tasks keep whatever they launched with. No arg → show current + available providers.
-#     <provider>   start new sub-tasks on that provider (must exist as $provdir/<provider>.sh)
+#     <provider>   start new sub-tasks on that claude provider (must exist as $provdir/<provider>.sh)
+#     agy          start new sub-tasks with Antigravity CLI (`agy --mode ... -i ...`)
 #     anthropic    default — cmux claude-teams on the official/current-env provider
 #     default      alias for anthropic
 _gwt_provider_file() { echo "${CC_LAUNCH_FILE:-$HOME/.config/cc-stack/launch}" }
@@ -747,8 +748,8 @@ gwt-provider() {
   if [[ -d "$provdir" ]]; then for p in "$provdir"/*.sh(N); do provs+=("${${p:t}:r}"); done; fi
   if (( $# == 0 )); then
     echo "current provider: $cur"
-    (( ${#provs[@]} )) && echo "available:        ${provs[*]} anthropic(default)"
-    echo "usage: gwt-provider <provider>   (e.g. kimi, glm, anthropic)"
+    echo "available:        ${provs:+$provs }agy anthropic(default)"
+    echo "usage: gwt-provider <provider>   (e.g. kimi, glm, agy, anthropic)"
     return 0
   fi
   local provider="$1"
@@ -758,8 +759,12 @@ gwt-provider() {
     printf 'anthropic\n' > "$f"
     echo "✔ new sub-tasks will use provider: anthropic (default)"
     return 0; fi
+  if [[ "$provider" == "agy" ]]; then
+    printf 'agy\n' > "$f"
+    echo "✔ new sub-tasks will use provider: agy (Antigravity CLI; existing sub-tasks unchanged)"
+    return 0; fi
   if [[ ! -f "$provdir/$provider.sh" ]]; then
-    echo "✗ no such provider: $provider; available: ${provs[*]:-(none)} anthropic(default)"; return 1; fi
+    echo "✗ no such provider: $provider; available: ${provs:+$provs }agy anthropic(default)"; return 1; fi
   printf '%s\n' "$provider" > "$f"
   echo "✔ new sub-tasks will use provider: $provider (existing sub-tasks unchanged)"
 }

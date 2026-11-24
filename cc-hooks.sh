@@ -325,8 +325,14 @@ exit 0
 #     user's prompt); any failure (no python3, malformed JSON, cc-state missing or erroring)
 #     degrades to a silent no-op. cmux-independent by design — pure file bookkeeping, no surfaces
 #     touched.
-status)
+status|agy-status)
+_is_agy=""; [ "$1" = "agy-status" ] && _is_agy=1
 shift
+# Antigravity's hook contract requires a valid JSON object (`{}`) on stdout; Claude Code's
+# UserPromptSubmit requires ZERO stdout (any stdout is injected into the model's context).
+# Emitting `{}` up-front for agy-status guarantees every early-exit path below satisfies both
+# contracts while sharing ONE fast-path and ONE cc-state call.
+[ -n "$_is_agy" ] && printf '{}\n'
 input="$(cat 2>/dev/null || true)"
 [ -n "$input" ] || exit 0
 
@@ -351,29 +357,44 @@ dbdir="${db%/*}"; [ "$dbdir" = "$db" ] && dbdir="."   # a bare filename has no d
 [ -f "$db" ] || [ -f "$dbdir/worktree-tasks.tsv" ] || exit 0
 
 # Parse the three fields we need from the hook payload: event \t cwd \t notification-message
-# (TAB-separated, message last). python reads real stdin via -c (no heredoc here); any parse
-# failure prints nothing → the event match below exits 0.
+# (TAB-separated, message last). Supports both Claude Code (snake_case) and Antigravity
+# (camelCase `hookEventName`, optional `workspacePaths` fallback). python reads real stdin via -c
+# (no heredoc here); any parse failure prints nothing → the event match below exits 0.
 parsed="$(printf '%s' "$input" | python3 -c '
 import json, sys
 try: d = json.load(sys.stdin)
 except Exception: sys.exit(0)
 if not isinstance(d, dict): sys.exit(0)
-sys.stdout.write("%s\t%s\t%s" % (d.get("hook_event_name") or "", d.get("cwd") or "", d.get("message") or ""))' 2>/dev/null || true)"
+ev = d.get("hook_event_name") or d.get("hookEventName") or ""
+cwd = d.get("cwd") or ""
+if not cwd:
+    wps = d.get("workspacePaths")
+    if isinstance(wps, list) and wps and isinstance(wps[0], str):
+        cwd = wps[0]
+sys.stdout.write("%s\t%s\t%s" % (ev, cwd, d.get("message") or ""))' 2>/dev/null || true)"
 ev="${parsed%%$'\t'*}"; rest="${parsed#*$'\t'}"
 cwd="${rest%%$'\t'*}"; msg="${rest#*$'\t'}"
 
 # Event → state. Notification only counts when the message mentions permission (that is the
 # "sub-task is stuck waiting for a human" signal); everything else is ignored, never written.
-case "$ev" in
-  UserPromptSubmit) state="working" ;;
-  Stop)             state="idle" ;;
-  Notification)
-    case "$msg" in
-      *[Pp]ermission*) state="blocked" ;;
-      *)               exit 0 ;;
-    esac ;;
-  *) exit 0 ;;
-esac
+if [ -n "$_is_agy" ]; then
+  case "$ev" in
+    PreInvocation) state="working" ;;
+    Stop)          state="idle" ;;
+    *)             exit 0 ;;
+  esac
+else
+  case "$ev" in
+    UserPromptSubmit) state="working" ;;
+    Stop)             state="idle" ;;
+    Notification)
+      case "$msg" in
+        *[Pp]ermission*) state="blocked" ;;
+        *)               exit 0 ;;
+      esac ;;
+    *) exit 0 ;;
+  esac
+fi
 
 # Canonical dir, same form the board stores. CDPATH= so a stray CDPATH can neither redirect the cd
 # nor echo into $canon — and the cd itself is the gate: an un-enterable cwd (dir gone, no access)
@@ -393,5 +414,5 @@ exit 0
 ;;
 
 *)
-  echo "usage: cc-hooks.sh worktree|status   (Claude Code hook JSON on stdin)" >&2; exit 2 ;;
+  echo "usage: cc-hooks.sh worktree|status|agy-status   (agent hook JSON on stdin)" >&2; exit 2 ;;
 esac

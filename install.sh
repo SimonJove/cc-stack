@@ -278,6 +278,46 @@ else
   say "  note: --no-verify bypasses this by design; the gate stops a slip, it is not a security boundary"
 fi
 
+# ── 4c. Antigravity CLI hooks (~/.gemini/config/hooks.json) ──
+# Drives gwt-status's STATUS column (working/idle) for sub-tasks launched with `gwt-provider agy`.
+# Top-level key `"cc-stack-status"` is merged in idempotently without disturbing any other hook.
+say "▸ 4c. Antigravity hooks (~/.gemini/config/hooks.json)"
+AGY_HK="$HOME/.gemini/config/hooks.json"
+CC_AGY_HK="$AGY_HK" CC_AGY_STAT="$CCT/cc-hooks.sh agy-status" \
+CC_TS="$ts" CC_DRY="$DRY" python3 - <<'PY'
+import json,os,shutil,sys,tempfile
+p=os.environ["CC_AGY_HK"];cmd=os.environ["CC_AGY_STAT"];dry=os.environ.get("CC_DRY","")
+TS=os.environ.get("CC_TS","");HM=os.environ.get("HOME","")
+def tilde(q): return "~"+q[len(HM):] if HM and q.startswith(HM+"/") else q
+def bak(q):
+    if not os.path.exists(q): return
+    if dry: print("  [dry-run] back up "+tilde(q)); return
+    b=q+".bak."+TS
+    try: shutil.copy2(q,b); print("  backed up → "+tilde(b))
+    except Exception as e: print("  ⚠ backup failed ("+str(e)+"), changing anyway")
+existed=os.path.exists(p)
+try: d=json.load(open(p,encoding="utf-8")) if existed else {}
+except Exception: d={}
+if not isinstance(d,dict): d={}
+want={
+    "PreInvocation":[{"type":"command","command":cmd}],
+    "Stop":[{"type":"command","command":cmd}],
+}
+if d.get("cc-stack-status")==want:
+    print("  ✓ already in place")
+    sys.exit(0)
+if existed: bak(p)
+if dry:
+    print("  [dry-run] would register cc-stack-status (PreInvocation, Stop) in "+tilde(p))
+    sys.exit(0)
+d["cc-stack-status"]=want
+os.makedirs(os.path.dirname(p),exist_ok=True)
+fd,tmp=tempfile.mkstemp(dir=os.path.dirname(p),prefix=".hooks.cc.")
+with os.fdopen(fd,"w",encoding="utf-8") as f: json.dump(d,f,ensure_ascii=False,indent=2)
+os.replace(tmp,p)
+print("  ✓ registered cc-stack-status (PreInvocation, Stop) in "+tilde(p))
+PY
+
 # ── 5. Global CLAUDE.md rules ──
 say "▸ 5. global CLAUDE.md rules"
 CMD="$HOME/.claude/CLAUDE.md"; RULES="$CC/claude-rules.md"
