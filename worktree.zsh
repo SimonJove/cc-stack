@@ -4,8 +4,9 @@
 #                  otherwise <project>/.worktrees/<name>
 #   the chosen base dir is auto-added to the project .gitignore
 #   branch         <prefix>/<name> (default prefix: feat)
-#   files auto-copied into a new worktree (gitignored but needed; space-separated relative paths, no spaces in paths):
-: ${CC_WT_COPY:=".env .env.local .claude/settings.local.json"}
+#   files or dirs auto-copied into a new worktree (gitignored but needed; space-separated relative paths, no
+#   spaces in paths; a dir is copied whole with the symlinks inside it kept; nothing the worktree has is overwritten):
+: ${CC_WT_COPY:=".env .env.local .claude/settings.local.json AGENTS.md .agents"}
 #   dir(s) SHARED across worktrees as independent copies: seeded from the main repo on create, and
 #   merged back into the main repo on gwt-rm (new files folded in; same-name-different-content clashes
 #   preserved as <name>.from-<branch>.<ext>, never overwriting main). Regenerable outputs (*-shots,
@@ -72,11 +73,13 @@ _gwt_bootstrap_wt() {
   fi
   local f
   for f in ${(s: :)CC_WT_COPY}; do
-    if [[ -f "$root/$f" ]]; then
+    if [[ -f "$root/$f" || -d "$root/$f" ]]; then
       # never overwrite: a REUSED branch/worktree may carry its own .env etc. — cc-dispatch.sh's
       # surface path skips existing files too, and the zsh side silently clobbered them (2026-08-21)
       if [[ -e "$wtpath/$f" ]]; then echo "  ↳ kept worktree's own $f"; continue; fi
-      mkdir -p "$wtpath/${f:h}"; cp -p "$root/$f" "$wtpath/$f" && echo "  ↳ copied $f"
+      # -R: a dir entry (.agents) travels whole and the symlinks inside it stay symlinks;
+      # -H: an entry that IS a symlink is still copied as its content, as plain `cp -p` did
+      mkdir -p "$wtpath/${f:h}"; cp -pRH "$root/$f" "$wtpath/$f" && echo "  ↳ copied $f"
     fi
   done
   # if-block, NOT `[[ ... ]] && ...`: that one-liner leaves the function rc=1 whenever

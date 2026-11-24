@@ -747,7 +747,7 @@ exec "$HOME/.config/cc-stack/cc-dispatch.sh" surface "$wtpath" "$prompt"
 # Called automatically by cc-hooks.sh worktree, and reused by wt-claude above (gwt-claude).
 # Usage: cc-dispatch.sh surface <path> [prompt]
 # Related env: CC_WT_PERMISSION_MODE (default auto; set plan for a plan-first sub-task),
-#   CC_WT_PRETRUST (default 1), CC_WT_COPY (files to copy into the worktree),
+#   CC_WT_PRETRUST (default 1), CC_WT_COPY (files/dirs to copy into the worktree),
 #   CC_WT_MODEL (optional --model pin, recorded for gwt-resume), CC_WT_SESSION_ID (pre-minted
 #   claude session id — the resume path replays the RECORDED uuid instead of minting),
 #   CC_WT_LAUNCH_CMD (resume mode: open the tab but launch THIS command verbatim; skips prompt
@@ -797,11 +797,11 @@ fi
 # copies the caller's .env into a foreign checkout.
 root="$(_cc_gitroot "$abspath")" || root=""
 if [ -n "$root" ] && [ "$root" != "$abspath" ]; then
-  for f in ${CC_WT_COPY:-.env .env.local .claude/settings.local.json}; do
-    [ -f "$root/$f" ] || continue
+  for f in ${CC_WT_COPY:-.env .env.local .claude/settings.local.json AGENTS.md .agents}; do
+    [ -f "$root/$f" ] || [ -d "$root/$f" ] || continue
     [ -e "$abspath/$f" ] && continue                 # don't overwrite if it already exists
     mkdir -p "$abspath/$(dirname "$f")" 2>/dev/null
-    cp -p "$root/$f" "$abspath/$f" 2>/dev/null
+    cp -pRH "$root/$f" "$abspath/$f" 2>/dev/null     # -R/-H: same semantics as _gwt_bootstrap_wt
   done
   # Seed the shared test corpus (CC_WT_SHARE; default + docs live in cc-worktree-shared.sh;
   # exported-empty disables). Idempotent — never overwrites files already in the worktree.

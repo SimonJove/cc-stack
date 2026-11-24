@@ -3081,7 +3081,10 @@ CR21="$(cn21 "$(mktemp -d)")"
   git commit -q --allow-empty -m i; git checkout -q -b feat/caller
   printf 'CALLER_SECRET=leaked\n' > .env
   mkdir -p .claude shared21; printf '{"caller":1}\n' > .claude/settings.local.json
-  printf 'caller corpus\n' > shared21/corpus.txt )
+  printf 'caller corpus\n' > shared21/corpus.txt
+  # default CC_WT_COPY dir entry: .agents travels whole, its relative symlinks kept as symlinks
+  printf 'caller agents\n' > AGENTS.md
+  mkdir -p .agents/skills skills21/s1; printf 'rule\n' > .agents/r.md; ln -s ../../skills21/s1 .agents/skills/s1 )
 # the TARGET: an unrelated repo's MAIN CHECKOUT — the shape whose --git-common-dir comes back relative
 TR21="$(cn21 "$(mktemp -d)")"
 ( cd "$TR21"; git init -q; git config user.email t@t; git config user.name t
@@ -3099,6 +3102,8 @@ ex21(){ [ -e "$1" ] && echo leaked || echo clean; }
 eq "main checkout: no .env leak"        "$(ex21 "$TR21/.env")" "clean"
 eq "main checkout: no settings leak"    "$(ex21 "$TR21/.claude/settings.local.json")" "clean"
 eq "main checkout: no corpus leak"      "$(ex21 "$TR21/shared21/corpus.txt")" "clean"
+eq "main checkout: no AGENTS.md leak"   "$(ex21 "$TR21/AGENTS.md")" "clean"
+eq "main checkout: no .agents leak"     "$(ex21 "$TR21/.agents")" "clean"
 eq "merge target NOT in caller repo"    "$(git -C "$CR21" config --get branch.tmain.ccMergeInto 2>/dev/null)" ""
 eq "merge target in the TARGET repo"    "$(git -C "$TR21" config --get branch.tmain.ccMergeInto 2>/dev/null)" "feat/caller"
 # control: the production shape (a LINKED worktree of the caller repo) must still get its
@@ -3108,6 +3113,9 @@ KD21="$(cn21 "$CR21/.claude/worktrees/kid21")"
 srf21 "$KD21"
 eq "linked worktree still gets .env"    "$(ex21 "$KD21/.env")" "leaked"
 eq "linked worktree still gets corpus"  "$(ex21 "$KD21/shared21/corpus.txt")" "leaked"
+eq "linked worktree gets AGENTS.md"     "$(cat "$KD21/AGENTS.md" 2>/dev/null)" "caller agents"
+eq "linked worktree gets .agents dir"   "$(cat "$KD21/.agents/r.md" 2>/dev/null)" "rule"
+eq "linked worktree .agents link kept"  "$(readlink "$KD21/.agents/skills/s1" 2>/dev/null)" "../../skills21/s1"
 eq "linked worktree merge target kept"  "$(git -C "$CR21" config --get branch.feat/kid21.ccMergeInto 2>/dev/null)" "feat/caller"
 
 # F10, third site — _cc_repo_of answers the close gate's "is this branch marked ready (gwt-done)"
@@ -4710,6 +4718,20 @@ W30_BO="$(zsh -c "source '$CC/worktree.zsh' >/dev/null 2>&1; $(w30env) CC_WT_COP
 eq "30 copy: checkout's .env kept"        "$(cat "$W30_F/.claude/worktrees/reuse/.env" 2>/dev/null)" "committed"
 eq "30 copy: absent file copied"          "$(cat "$W30_F/.claude/worktrees/reuse/.env2" 2>/dev/null)" "absent file still gets copied"
 eq "30 copy: kept line printed"           "$(printf '%s' "$W30_BO" | grep -c "kept worktree's own .env")" "1"
+# dir entries (e.g. .agents): copied whole with inner symlinks kept as symlinks (a followed link
+# would turn s1 into a real dir and readlink would answer empty); a dir the checkout already
+# carries is kept whole — the root's untracked extra.md must not leak into it
+W30_G=$(mktemp -d); W30_G="$(W30_CN "$W30_G")"
+( cd "$W30_G"; git init -q; git config user.email t@t; git config user.name t; git commit -q --allow-empty -m i; git branch -M main
+  mkdir -p tracked; echo committed > tracked/keep.md; git add tracked; git commit -q -m "track a dir"
+  mkdir -p .claude .agents/skills shared/s1; echo rule > .agents/r.md; echo skill > shared/s1/SKILL.md
+  ln -s ../../shared/s1 .agents/skills/s1; echo root-only > tracked/extra.md )
+W30_GO="$(zsh -c "source '$CC/worktree.zsh' >/dev/null 2>&1; $(w30env) CC_WT_COPY='.agents tracked' _gwt_bootstrap_wt '$W30_G' '$W30_G/.claude/worktrees/dirs' feat/dirs" 2>&1)"
+W30_GW="$W30_G/.claude/worktrees/dirs"
+eq "30 copy: dir entry copied"            "$(cat "$W30_GW/.agents/r.md" 2>/dev/null)" "rule"
+eq "30 copy: inner symlink kept"          "$(readlink "$W30_GW/.agents/skills/s1" 2>/dev/null)" "../../shared/s1"
+eq "30 copy: checkout's own dir kept"     "$([ -e "$W30_GW/tracked/extra.md" ] && echo overwritten || echo kept)" "kept"
+eq "30 copy: dir kept line printed"       "$(printf '%s' "$W30_GO" | grep -c "kept worktree's own tracked")" "1"
 
 # ── gate round (2026-08-22): refusal must be fail-closed, a kept branch keeps its metadata,
 # squash merges count, liveness matches exactly, collect runs after the guard, empty share OK ──
@@ -4848,7 +4870,7 @@ HOME="$W30_KH" zsh -c "source '$CC/worktree.zsh' >/dev/null 2>&1; $(w30env) CC_W
 eq "30 seed-on: bootstrap rc=0"           "$?" "0"
 rm -rf "$W30_KH"
 
-rm -rf "$W30_D" "$W30_DB" "$W30_DB2" "$W30_D2" "$W30_R" "$W30_F" "$W30_WS" "$W30_G1" "$W30_G1B" "$W30_SQ" "$W30_G5" "$W30_LK" "$W30_G8" "$W30_SL" "$W30_TD" "$W30_J" "$W30_K" "$W30_T" "$W30_S" "$W30_TRUST" "$W30_TT"
+rm -rf "$W30_D" "$W30_DB" "$W30_DB2" "$W30_D2" "$W30_R" "$W30_F" "$W30_G" "$W30_WS" "$W30_G1" "$W30_G1B" "$W30_SQ" "$W30_G5" "$W30_LK" "$W30_G8" "$W30_SL" "$W30_TD" "$W30_J" "$W30_K" "$W30_T" "$W30_S" "$W30_TRUST" "$W30_TT"
 
 echo ""
 echo "== 19. gwt-done as a standalone command (no zsh, no sourcing) =="
