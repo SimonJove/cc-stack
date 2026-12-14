@@ -159,6 +159,11 @@ if [ -z "$rows_src" ]; then
   echo "no records"; exit 0      # same split the old render kept: store gone ≠ nothing matched
 fi
 
+# Codex uses cmux hook data. Enrich live rows only, leaving the ledger intact.
+if [ -z "$archive" ] && [[ "$rows_src" == *provider=codex* ]]; then
+  enriched="$(printf '%s\n' "$rows_src" | python3 "$SELF/cc-codex.py" board)" && rows_src="$enriched"
+fi
+
 # ── tab liveness: one cmux probe per WORKSPACE (live board only) ──────────────────────
 # `cmux list-pane-surfaces` lists the CALLER's workspace ($CMUX_WORKSPACE_ID) and the CLI has no
 # "every workspace" flag (live-probed 2026-08-16: 8 surfaces unscoped, 13 enumerated one workspace
@@ -291,10 +296,11 @@ rows="$(printf '%s\n' "$rows_src" | \
     auth = (rt != "" && ((rt, c) in WT)) ? 1 : 0                  # only then is PP authoritative
     pc = (auth && ((rt, $2) in PP)) ? PP[rt, $2] : ""
     lh = (LIVE != "" && $3 != "" && index(LIVE, $3) > 0) ? 1 : 0
-    print c, $2, $3, $6, $7, st, ts, pc, auth, lh, (auth ? rt : "")
+    is_codex = ($8 ~ /(^|:)provider=codex(:|$)/)
+    print c, $2, $3, $6, $7, st, ts, pc, auth, lh, (auth ? rt : ""), is_codex
   }')"
 n=0; out=""
-while IFS="$US" read -r cdir br ref task parent state sts parcfg auth livehit candroot; do
+while IFS="$US" read -r cdir br ref task parent state sts parcfg auth livehit candroot is_codex; do
   [ -n "$cdir" ] || continue
   if [ -n "$archive" ]; then
     tab="-"; cell="-"
@@ -342,6 +348,7 @@ while IFS="$US" read -r cdir br ref task parent state sts parcfg auth livehit ca
     fi
   fi
   [ -n "$par" ] || par="-"
+  [ "$is_codex" = 1 ] && cell="codex $cell"
   out="$out$tab|$br|$par|$cell|$cdir|$task
 "
   n=$((n+1))

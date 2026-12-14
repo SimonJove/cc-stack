@@ -541,7 +541,7 @@ gwt-collect() {
 gwt-help() {
   cat <<'EOF'
 cc-stack · worktree sub-task commands
-  gwt-claude <name> "<initial-prompt>"   build worktree + new tab running claude (auto mode) + send prompt
+  gwt-claude <name> "<prompt>" --base <parent> [--agent codex|claude|agy]   dispatch one worktree task
   gwt-new <name>                         build worktree and cd into it (opens an empty workspace, no claude)
   gwt-ls                                 git worktree list
   gwt-tree                               hierarchical board: branch tree, merge target, ready state, tab liveness
@@ -566,7 +566,7 @@ cc-stack · worktree sub-task commands
                                          RECORDED stable surface uuid — never a short ref, which drifts)
   gwt-prune                              compact the task list (drop dead records + keep newest per dir)
   gwt-clean                              git worktree prune + show current state
-  gwt-provider <name>                    set which AI provider starts NEW sub-tasks: gwt-provider kimi|glm|agy|anthropic (existing sub-tasks unchanged); no arg shows current + available
+  gwt-provider <name>                    set which AI provider starts NEW sub-tasks: gwt-provider kimi|glm|agy|codex|anthropic (existing sub-tasks unchanged); no arg shows current + available
 Note: telling the main Claude to "open a worktree / spin off a sub-task" auto-triggers the hook to open a parallel tab;
       sub-tasks default to auto mode (investigate, then edit — no approval gate; prefix CC_WT_PERMISSION_MODE=plan to
       force the old plan gate); commit/merge/cleanup all require human authorization.
@@ -732,10 +732,11 @@ gwt-clean() {
   echo "  (delete one with: gwt-rm <name> [--branch])"
 }
 
-# gwt-provider [kimi|glm|agy|anthropic|default] — choose which AI provider/runner starts NEW worktree sub-tasks.
+# gwt-provider [kimi|glm|agy|codex|anthropic|default] — choose which AI provider/runner starts NEW worktree sub-tasks.
 #   Provider env is process-local, so this only affects sub-tasks spawned AFTER the change; already-running
 #   sub-tasks keep whatever they launched with. No arg → show current + available providers.
 #     <provider>   start new sub-tasks on that claude provider (must exist as $provdir/<provider>.sh)
+#     codex        start new sub-tasks with cmux codex-teams
 #     agy          start new sub-tasks with Antigravity CLI (`agy --mode ... -i ...`)
 #     anthropic    default — cmux claude-teams on the official/current-env provider
 #     default      alias for anthropic
@@ -751,8 +752,8 @@ gwt-provider() {
   if [[ -d "$provdir" ]]; then for p in "$provdir"/*.sh(N); do provs+=("${${p:t}:r}"); done; fi
   if (( $# == 0 )); then
     echo "current provider: $cur"
-    echo "available:        ${provs:+$provs }agy anthropic(default)"
-    echo "usage: gwt-provider <provider>   (e.g. kimi, glm, agy, anthropic)"
+    echo "available:        ${provs:+$provs }agy codex anthropic(default)"
+    echo "usage: gwt-provider <provider>   (e.g. kimi, glm, agy, codex, anthropic)"
     return 0
   fi
   local provider="$1"
@@ -766,8 +767,8 @@ gwt-provider() {
     printf 'agy\n' > "$f"
     echo "✔ new sub-tasks will use provider: agy (Antigravity CLI; existing sub-tasks unchanged)"
     return 0; fi
-  if [[ ! -f "$provdir/$provider.sh" ]]; then
-    echo "✗ no such provider: $provider; available: ${provs:+$provs }agy anthropic(default)"; return 1; fi
+  if [[ "$provider" != codex && ! -f "$provdir/$provider.sh" ]]; then
+    echo "✗ no such provider: $provider; available: ${provs:+$provs }agy codex anthropic(default)"; return 1; fi
   printf '%s\n' "$provider" > "$f"
   echo "✔ new sub-tasks will use provider: $provider (existing sub-tasks unchanged)"
 }

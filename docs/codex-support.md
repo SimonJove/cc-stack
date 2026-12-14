@@ -1,7 +1,19 @@
 # cc-stack 支持 Codex —— 设计（2026-08-23）
 
-**状态**:设计定稿,未实施。分支 `feature/codex-support`,**不合并进 main**。
-实施前必须先跑第 8 节的探针清单(P1-P7),其中任何一条的结果都可能改动本设计。
+**2026-12-13 实现进度**　`feature/codex-support` 已接入 Codex 主会话和子任务。
+下文保留 8 月的设计记录。实际用法见 [README](../README.md#codex-parent-and-codex-children)。
+
+- 主会话显式调用 `cc-dispatch.sh wt-claude … --base <直接父分支> --agent codex`。
+  沿用 `gwt-provider codex` 和 `CC_WT_PROVIDER=codex`，未引入独立的 `gwt-agent` 配置。
+- 子任务通过 `cmux codex-teams` 启动，默认限制在工作区内写入，`plan` 只读。
+  目录信任由用户确认。当前实现不修改 Codex 配置或注册全局 Codex 钩子。
+- 看板和恢复通过 `cc-codex.py` 读取 cmux 的 Codex 会话记录。能确认线程时保存其 ID。
+  记录缺失且无法唯一匹配时，恢复会打开空闲 Codex 标签，不会猜测最近使用的会话。
+- 已用真实 cmux 验证 Codex 从 campaign 派发 Codex 子任务、回报父标签、看板状态变化和
+  `gwt-done` 就绪标记。首次显示输入框时，cmux 可能还没写出线程 ID，派发器会短暂重试。
+  线程恢复和嵌套派发由隔离 Git 仓库中的模拟 cmux 测试覆盖。
+
+## 原设计
 
 目标(用户 2026-08-22 拍板,四个驱动需求全要):
 

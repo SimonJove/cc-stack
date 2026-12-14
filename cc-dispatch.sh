@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # cc-dispatch.sh · THE dispatch pipeline — one script, nine subcommands.
-#   wt-claude <name> <prompt> [--prefix <p>] [--base <b>]   gwt-claude implementation: build/reuse
+#   wt-claude <name> <prompt> [--prefix <p>] [--base <b>] [--agent codex|claude|agy]   gwt-claude implementation: build/reuse
 #                                                             the worktree, then delegate to surface
 #                                                             [absorbs cc-worktree-claude.sh]
 #   surface   <path> [prompt]                                open tab + copy .env + trust + launch +
@@ -78,7 +78,7 @@ CC_SELF="$( (CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd -P) 2>/dev/nu
 # 24h): fail-open and calibration misses append a line, so renderer drift is visible the same
 # day. CC_SEND_QUIET=1 suppresses the fail-open breadcrumb for call sites that knowingly target
 # a plain shell (nothing to recognize there — e.g. the launch command right after the RDY probe).
-CCSEND_PATTERNS_DEFAULT='^❯:^>'
+CCSEND_PATTERNS_DEFAULT='^❯:^>:^›'
 CCSEND_LINES=40        # read-screen window: wide enough that a wrapped draft's prompt line stays in it
 
 # Busy fast-path patterns (hardening layer 5): when the target claude is WORKING, the input box
@@ -187,6 +187,8 @@ _ccsend_eval() {       # stdin: screen text → "empty<TAB>line" | "busy<TAB>lin
                                              # preview shows the draft, not a leading blank
                                              # (all-whitespace still reads empty below)
             st = (rest ~ /^[ \t\r]*$/) ? "empty" : "busy"
+            # Codex renders this hint in an empty composer.
+            if (L[i] ~ /^›/ && rest == "Ask Codex to do anything") st = "empty"
             if (st == "busy")                # idle mode placeholder inside an empty agy box is
               for (k = 1; k <= nph; k++) {   # NOT a human draft (live-probed 2026-11-23)
                 ph = PH[k]; sub(/^\^/, "", ph)
@@ -721,6 +723,36 @@ _cc_agy_pm_flags(){
   esac
 }
 
+# Resolve the runner before creating a worktree. A missing Codex must never
+# silently send the brief to a Claude provider.
+_cc_provider(){
+  if [ -n "${CC_WT_LAUNCH_CMD:-}" ]; then
+    case "$CC_WT_LAUNCH_CMD" in
+      "cmux codex-teams"|"cmux codex-teams "*) echo codex ;;
+      agy|"agy "*) echo agy ;;
+    esac
+    return
+  fi
+  printf '%s' "${CC_WT_PROVIDER:-$(cat "${CC_LAUNCH_FILE:-$HOME/.config/cc-stack/launch}" 2>/dev/null)}"
+}
+_cc_check_provider(){
+  [ "$1" != codex ] || command -v codex >/dev/null 2>&1 || {
+    echo "✗ Codex CLI unavailable on PATH" >&2; return 1; }
+}
+_cc_codex_cmd(){ # permission mode, validated model, optional thread uuid
+  local sandbox=workspace-write model="$2"
+  [ "$1" = plan ] && sandbox=read-only
+  case "$model" in -*|*[!A-Za-z0-9._-]*) model="" ;; esac
+  printf 'cmux codex-teams%s --sandbox %s --ask-for-approval on-request%s' \
+    "${3:+ resume $3}" "$sandbox" "${model:+ --model $model}"
+}
+_cc_caller_uuid(){
+  local id="${CC_CALLER_SURFACE_UUID:-${CMUX_SURFACE_ID:-}}"
+  [ -n "$id" ] || id="$(_cc_agent_env CMUX_SURFACE_ID)"
+  case "$id" in *[!0-9A-Fa-f-]*) return ;; esac
+  printf '%s' "$id"
+}
+
 case "${1:-}" in
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -728,13 +760,13 @@ case "${1:-}" in
 #   This subcommand only handles "build/reuse the worktree + ensure .gitignore", then DELEGATES the
 #   whole "open tab + copy .env + start ccteam (plan) + pre-trust + send prompt + register" part to
 #   surface (single source of truth, avoids two copies of the logic drifting).
-# Usage: cc-dispatch.sh wt-claude <name> <initial-prompt> [--prefix <p>] [--base <b>]
+# Usage: cc-dispatch.sh wt-claude <name> <initial-prompt> [--prefix <p>] [--base <b>] [--agent codex|claude|agy]
 #        (legacy positional form still accepted: <name> <initial-prompt> [branch-prefix=feat] [base=HEAD])
 wt-claude)
 shift
 name="${1:-}"; prompt="${2:-}"
 [ -n "$name" ] && [ -n "$prompt" ] || {
-  echo "usage: cc-dispatch.sh wt-claude <name> <initial-prompt> [--prefix <p>] [--base <b>]" >&2; exit 2; }
+  echo "usage: cc-dispatch.sh wt-claude <name> <initial-prompt> [--prefix <p>] [--base <b>] [--agent codex|claude|agy]" >&2; exit 2; }
 shift 2
 
 # Flag form (what the worktree-subtask skill documents) or legacy positionals — both work.
@@ -742,6 +774,13 @@ prefix="feat"; base="HEAD"; posi=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --base)   [ -n "${2:-}" ] || { echo "✗ --base needs a value" >&2; exit 2; }; base="$2"; shift 2 ;;
+    --agent)
+      case "${2:-}" in
+        codex|agy) export CC_WT_PROVIDER="$2" ;;
+        claude) export CC_WT_PROVIDER=anthropic ;;
+        *) echo "✗ --agent needs codex, claude or agy" >&2; exit 2 ;;
+      esac
+      shift 2 ;;
     --prefix) [ -n "${2:-}" ] || { echo "✗ --prefix needs a value" >&2; exit 2; }; prefix="$2"; shift 2 ;;
     *)
       posi=$((posi+1))
@@ -750,6 +789,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+_cc_check_provider "$(_cc_provider)" || exit 1
 # Must be inside cmux (this whole thing is designed around cmux tabs)
 command -v cmux >/dev/null 2>&1 && cmux ping >/dev/null 2>&1 || {
   echo "✗ can't reach cmux, aborting (this command needs cmux)" >&2; exit 1; }
@@ -803,6 +843,9 @@ path="${1:-}"; prompt="${2:-}"
 abspath="$(cd "$path" 2>/dev/null && pwd -P)" || exit 2
 # Resume mode (gwt-resume reopen): CC_WT_LAUNCH_CMD carries the fully composed replay command.
 rsmode="${CC_WT_LAUNCH_CMD:+1}"
+_provider="$(_cc_provider)"
+_cc_check_provider "$_provider" || exit 1
+case "$_provider" in codex|agy) agent="$_provider" ;; *) agent=claude ;; esac
 
 # ── Commit gate ── mount git's own pre-commit on this worktree's repo. Deliberately BEFORE the cmux
 # checks below: the worktree already exists by now, and a cmux hiccup that costs us the tab must not
@@ -864,19 +907,8 @@ if [ -n "${CC_CALLER_CWD:-}" ] && command -v git >/dev/null 2>&1; then
     CC_CAPTURE_CRUMB=1 "$CC_SELF/cc-merge.sh" capture-dispatch "$_root" "$_br" "$CC_CALLER_CWD" "${CC_WT_BASE:-}"
 fi
 
-# Resolve provider/runner early so agent-specific prep (pre-trust, working agreement, launch, TUI
-# probe) all share one verdict. `gwt-provider` writes $CC_LAUNCH_FILE (default anthropic; `agy` =
-# Antigravity CLI; any other name = `cld <name>`). CC_WT_PROVIDER overrides per dispatch.
-_provider=""; _is_agy=""
-if [ -n "$rsmode" ]; then
-  case "$CC_WT_LAUNCH_CMD" in agy|"agy "*) _is_agy=1 ;; esac
-else
-  _provider="${CC_WT_PROVIDER:-$(cat "${CC_LAUNCH_FILE:-$HOME/.config/cc-stack/launch}" 2>/dev/null)}"
-  [ "$_provider" = "agy" ] && _is_agy=1
-fi
-
-# Pre-authorize trust for this worktree, skipping claude's "Do you trust this folder?" prompt (more robust than screen-scraping; CC_WT_PRETRUST=0 disables; skipped for agy which does not read ~/.claude.json)
-[ -z "$_is_agy" ] && [ "${CC_WT_PRETRUST:-1}" != "0" ] && "$HOME/.config/cc-stack/cc-trust.sh" "$abspath" >/dev/null 2>&1
+# Other agents have their own trust policy.
+[ "$agent" = claude ] && [ "${CC_WT_PRETRUST:-1}" != "0" ] && "$HOME/.config/cc-stack/cc-trust.sh" "$abspath" >/dev/null 2>&1
 
 # Caller (main task) surface / workspace — backchannel + target workspace.
 # csuuid: the caller's STABLE surface uuid. This process runs INSIDE the dispatching parent
@@ -885,11 +917,7 @@ fi
 # on the opened-tabs ledger row alike. The short
 # caller_surface ref below stays what it always was: a backchannel address, not an identity.
 # CC_CALLER_SURFACE_UUID overrides it (tests; a caller that knows better).
-csuuid="${CC_CALLER_SURFACE_UUID:-${CMUX_SURFACE_ID:-}}"
-# Env-filtering agent (Codex's shell_environment_policy) → recover the identity from the agent
-# process itself rather than dispatching an unowned tab. See _cc_agent_env.
-[ -n "$csuuid" ] || csuuid="$(_cc_agent_env CMUX_SURFACE_ID)"
-case "$csuuid" in *[!0-9A-Fa-f-]*) csuuid="" ;; esac
+csuuid="$(_cc_caller_uuid)"
 [ -n "$csuuid" ] || echo "⚠ no \$CMUX_SURFACE_ID and none recoverable from the calling agent: this dispatch records NO parent, so cc-dispatch.sh close will refuse this tab until gwt-done marks it ready" >&2
 # Recover both from the same caller. Pin the query even in a background tab.
 _cws="${CMUX_WORKSPACE_ID:-}"
@@ -1002,8 +1030,18 @@ else
   way1="(1) You are NOT in plan mode — no plan-approval round-trip. Investigate first (read the code and the relevant docs until the logic is actually clear), then implement without waiting for me; do not start typing code off a guess. Do still stop and ask before a structural or destructive decision (schema/migration, cross-module refactor, deleting or rewriting existing behaviour, anything outside this brief)."
 fi
 full="$prompt"
-if [ -n "$prompt" ]; then
-  if [ -n "$_is_agy" ]; then
+if [ -n "$prompt" ] && [ "$agent" = codex ]; then
+  full="$full
+——[Working agreement] $way1
+Follow the project AGENTS.md and applicable skills. Keep edits inside the starting worktree. Leave the branch in place. Committing, rebasing, merging, pushing, removing worktrees, deleting branches and force operations require explicit human authorization."
+  if [ -n "$csuuid" ]; then
+    full="$full
+Report results or questions with ~/.config/cc-stack/cc-dispatch.sh send $csuuid \"message\". Never send raw terminal keystrokes."
+  fi
+  full="$full
+After completing the work and reporting back, run ~/.config/cc-stack/gwt-done to mark the branch ready. Its merge target is already recorded. If the sandbox blocks the cmux socket or shared Git config, request escalation for that specific command."
+elif [ -n "$prompt" ]; then
+  if [ "$agent" = agy ]; then
     full="$full
 ——[Working agreement] $way1 (2) Follow this project's own AGENTS.md / GEMINI.md / CLAUDE.md and project harness config throughout; don't drift toward your own defaults. (3) After making changes, commit / rebase / merge / push / removing the worktree or branch ALL require human authorization — stop at 'keep the branch'. (4) When you finish implementing and have reported back, run \`~/.config/cc-stack/gwt-done\` (the absolute path — \`gwt-done\` alone is a zsh function that does NOT exist in your non-interactive shell; if the terminal sandbox blocks writing .git/config, re-run it with BypassSandbox: true) to mark this branch ready; your merge target is already recorded, so you never choose where to merge, and you never merge without my authorization."
     [ -n "$caller_surface" ] && full="$full (5) To report back / ask the main task: run \`~/.config/cc-stack/cc-dispatch.sh send $caller_surface \"message\"\` with BypassSandbox: true (cmux's Unix socket sits outside the terminal sandbox; cc-send waits out any half-typed line instead of colliding — never use raw cmux send + Enter)."
@@ -1025,7 +1063,7 @@ fi
 # caller pass a pre-minted one. Antigravity (`agy`) mints its own conversationId (recorded by cmux into
 # ~/.cmuxterm/antigravity-hook-sessions.json), so no --session-id is minted or passed for agy.
 sid=""; sess=""
-if [ -z "$_is_agy" ]; then
+if [ "$agent" = claude ]; then
   sid="$(printf '%s' "${CC_WT_SESSION_ID:-$(uuidgen 2>/dev/null)}" | tr '[:upper:]' '[:lower:]')"
   case "$sid" in
     *[!0-9a-f-]*) sid="" ;;    # defensive: anything but a plain uuid → drop, never a broken launch
@@ -1040,22 +1078,29 @@ mdl="${CC_WT_MODEL:-}"
 case "$mdl" in
   *[!A-Za-z0-9._\[\]-]*) mdl="" ;;
 esac
+if [ "$agent" = codex ]; then
+  case "$mdl" in -*|*[!A-Za-z0-9._-]*) mdl="" ;; esac
+fi
 mflag=""; [ -n "$mdl" ] && mflag=" --model $mdl"
+launch_failed=""
 
 if [ -n "$rsmode" ]; then
   # Resume mode: CC_WT_LAUNCH_CMD arrives fully composed from the recorded args (uuid/provider/
   # pm/model) — no prompt to send (the session IS the context), nothing to mint, no board row;
   # the resume caller refreshes the existing row's surface ref itself.
   pf=""
-  ( export CC_SEND_QUIET=1 CC_SEND_NOVERIFY=1; _ccsend "$ref" "$CC_WT_LAUNCH_CMD" ) >/dev/null 2>&1 || true
+  ( export CC_SEND_QUIET=1 CC_SEND_NOVERIFY=1; _ccsend "$ref" "$CC_WT_LAUNCH_CMD" ) >/dev/null 2>&1 || launch_failed=1
 else
 # Provider for NEW sub-tasks: resolved above from CC_WT_PROVIDER / $CC_LAUNCH_FILE (default anthropic).
-# anthropic/default → cmux claude-teams on the official/current-env provider; agy → Antigravity CLI;
+# anthropic/default → cmux claude-teams, agy → Antigravity CLI, codex → cmux codex-teams.
 # any other name → `cld <name>`, which sources ~/.config/claude/llm-provider/<name>.sh in the new tab.
 prov_rec="anthropic"
-if [ -n "$_is_agy" ]; then
+if [ "$agent" = codex ]; then
+  prov_rec=codex
+  launch="$(_cc_codex_cmd "$pm" "$mdl" "")"
+elif [ "$agent" = agy ]; then
   prov_rec="agy"
-  launch="agy $(_cc_agy_pm_flags "$pm")"
+  launch="agy $(_cc_agy_pm_flags "$pm")$mflag"
 else
   case "$_provider" in
     ""|anthropic|default) launch="ccteam" ;;
@@ -1065,9 +1110,11 @@ else
     *[!A-Za-z0-9._-]*|.*|*/*|*..*) launch="ccteam" ;;   # invalid/leading-dot/traversal → safe default
     *)                    launch="cld $_provider"; prov_rec="$_provider" ;;
   esac
+  launch="$launch$sess --permission-mode $pm$mflag"
 fi
 # launch-args for the board's 8th TSV field — exactly what gwt-resume replays later, plus the two
 # STABLE surface identities the tab-close gate keys on. uuid omitted when minting failed (or agy);
+# Codex records the thread id later if the cmux hook has reported one.
 # csuuid = the DISPATCHING PARENT's surface (this process runs inside it), suuid = the child tab's
 # own surface; model stays composed LAST (a model id may itself contain colons).
 largs=""; [ -n "$sid" ] && largs="uuid=$sid"
@@ -1084,26 +1131,23 @@ largs="${largs:+$largs:}provider=$prov_rec:pm=$pm"
 find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'cc-wt-prompt.*' -mtime +1 -exec rm -f {} + 2>/dev/null || true
 pf=""
 if [ -n "$full" ]; then
-  pf="${TMPDIR:-/tmp}/cc-wt-prompt.$$.txt"
-  printf '%s' "$full" > "$pf"
-  if [ -n "$_is_agy" ]; then
-    _lcmd="$launch$mflag -i \"\$(cat '$pf')\""
-  else
-    _lcmd="$launch$sess --permission-mode $pm$mflag \"\$(cat '$pf')\""
-  fi
+  pf="$(mktemp "${TMPDIR:-/tmp}/cc-wt-prompt.XXXXXXXX")" || exit 1
+  printf '%s' "$full" > "$pf" || exit 1
+  case "$agent" in
+    agy)   launch="$launch -i" ;;
+    codex) launch="$launch --" ;;
+  esac
+  qpf="'$pf'"
+  case "$pf" in *"'"*) printf -v qpf '%q' "$pf" ;; esac
+  _lcmd="$launch \"\$(cat $qpf)\""
   # Routed through cc-send (the single injection exit point). The tab is still a SHELL here — no
   # agent input box yet — so CC_SEND_QUIET suppresses the fail-open breadcrumb that an
   # unrecognized shell prompt would otherwise write on every dispatch, and CC_SEND_NOVERIFY=1
   # (H3) skips the post-send verify: on a ❯-prompt shell the launch echo would read as a busy
   # composer and false-alarm. Nothing is lost — there is no composer to verify on a shell.
-  ( export CC_SEND_QUIET=1 CC_SEND_NOVERIFY=1; _ccsend "$ref" "$_lcmd" ) >/dev/null 2>&1 || true
+  ( export CC_SEND_QUIET=1 CC_SEND_NOVERIFY=1; _ccsend "$ref" "$_lcmd" ) >/dev/null 2>&1 || launch_failed=1
 else
-  if [ -n "$_is_agy" ]; then
-    _lcmd="$launch$mflag"
-  else
-    _lcmd="$launch$sess --permission-mode $pm$mflag"
-  fi
-  ( export CC_SEND_QUIET=1 CC_SEND_NOVERIFY=1; _ccsend "$ref" "$_lcmd" ) >/dev/null 2>&1 || true
+  ( export CC_SEND_QUIET=1 CC_SEND_NOVERIFY=1; _ccsend "$ref" "$launch" ) >/dev/null 2>&1 || launch_failed=1
 fi
 fi
 
@@ -1113,7 +1157,7 @@ fi
 # tui=1 records that the TUI was SEEN up (feeds the cc-send calibration below). After answering
 # the trust dialog we no longer break blind: sleep and let the loop confirm the TUI, so the
 # calibration never reads a pre-TUI screen and cries "renderer drift".
-tui=""
+tui=""; needs_trust=""
 for _ in $(seq 1 24); do
   # F5 fix (round 2): match over the WHOLE 30-line capture — the trust dialog is a BOX whose
   # question sits ~15-17 lines above the options/footer, so a bottom-15 window can miss it
@@ -1131,7 +1175,18 @@ for _ in $(seq 1 24); do
   # — pre-auth silently failing again — so anything asking "do you trust" gets answered, and
   # the TUI-first arm keeps a transcript QUOTE of the question from being answered instead.
   scr="$(cmux read-screen --surface "$ref" --lines 30 2>/dev/null | tr 'A-Z' 'a-z')"
-  if [ -n "$_is_agy" ]; then
+  if [ "$agent" = codex ]; then
+    [ -z "$launch_failed" ] || break
+    # Never answer a trust, sign-in or permission prompt on the user's behalf.
+    case "$scr" in
+      *"do you trust"*|*"trust this directory"*)
+        needs_trust=1
+        echo "⚠ Codex is waiting for your trust decision in $ref" >&2
+        break ;;
+      *"esc to interrupt"*|*"? for shortcuts"*|*"› "*)
+        tui=1; break ;;
+    esac
+  elif [ "$agent" = agy ]; then
     # Antigravity CLI TUI markers + project trust dialog (live-probed 2026-11-23, antigravity-cli 1.5.14):
     # IMPORTANT: the trust dialog ALREADY renders "<mode> · <model>" on its bottom-right line, so
     # NEVER match "auto · " / "plan · " here — only markers that appear exclusively in the live TUI
@@ -1170,12 +1225,11 @@ done
 [ -n "$pf" ] && [ -n "$tui" ] && rm -f "$pf" 2>/dev/null
 # F3 (round 2): when the TUI was never confirmed the file is KEPT — say so, with the path, so a
 # tab that idles with an empty prompt is diagnosable instead of mysterious.
-if [ -n "$pf" ] && [ -z "$tui" ]; then
-  _tui_name="claude"; [ -n "$_is_agy" ] && _tui_name="agy"
+if [ -n "$pf" ] && [ -z "$tui" ] && [ -z "$needs_trust" ]; then
   # round 4: also crumb it to cc-failures.log — the hook path discards stdout/stderr, so a
   # stderr-only line never reaches the board; _ccsend_crumb is the channel that does.
-  _ccsend_crumb "$ref" "$_tui_name TUI never confirmed — prompt kept in $pf; if the tab idles with an empty prompt, submit it by hand"
-  echo "⚠ $_tui_name TUI never confirmed — prompt kept in $pf" >&2
+  _ccsend_crumb "$ref" "$agent TUI never confirmed — prompt kept in $pf; if the tab idles with an empty prompt, submit it by hand"
+  echo "⚠ $agent TUI never confirmed — prompt kept in $pf" >&2
 fi
 
 # ── Register into the task list (so gwt-status can show "which worktree is doing what") ──
@@ -1185,6 +1239,20 @@ fi
 # single authority), so an empty target still means "board falls back to its trunk heuristic".
 # SKIPPED in resume mode: the row already exists; `cc-dispatch.sh resume` refreshes its surface ref.
 if [ -z "$rsmode" ]; then
+  if [ "$agent" = codex ] && [ -n "$suuid" ] && [ -n "$tui" ]; then
+    # The composer can appear before cmux publishes the first Codex hook.
+    # Allow a short delay for a prompted launch, then leave the id unknown.
+    # An idle tab may not start a thread until the user sends a message.
+    for delay in 0 0.2 0.5 1 2; do
+      [ "$delay" = 0 ] || sleep "$delay"
+      sid="$(python3 "$CC_SELF/cc-codex.py" find "$abspath" "$suuid" "" | cut -f2)"
+      [ -z "$sid" ] && [ -n "$prompt" ] || break
+    done
+    # cc-state caps launch arguments at 200 characters. Keep the whole
+    # model pin if adding the optional thread id would truncate it.
+    with_thread="uuid=$sid:$largs"
+    if [ -n "$sid" ] && [ "${#with_thread}" -le 200 ]; then largs="$with_thread"; fi
+  fi
   "$CC_SELF/cc-state" task-set-launch "$abspath" "${caller_surface:-}" "${largs:-}"
 fi
 
@@ -1198,11 +1266,25 @@ fi
 # launch command, so read it back off `--resume <uuid>` / `--conversation <uuid>` rather than record the unused fresh id.
 tabsid="$sid"
 [ -n "$rsmode" ] && tabsid="$(printf '%s' "$CC_WT_LAUNCH_CMD" \
-  | awk '{for(i=1;i<NF;i++) if ($i=="--resume" || $i=="--conversation") {print $(i+1); exit}}')"
+  | awk '{for(i=1;i<NF;i++) if ($i=="--resume" || $i=="--conversation" || $i=="resume") {print $(i+1); exit}}')"
 "$CC_SELF/cc-state" tab-add "$suuid" "$csuuid" "$abspath" "$tabsid"
 
-echo "✔ new tab : $ref  ${suuid:+uuid=$suuid  }cwd=$abspath  $(if [ -n "$rsmode" ]; then echo '(resume launch sent)'; elif [ -n "$prompt" ]; then echo '(initial prompt sent)'; elif [ -n "$_is_agy" ]; then echo '(idle agy)'; else echo '(idle ccteam)'; fi)"
-[ -n "$caller_surface" ] && echo "✔ backchannel: the new $([ -n "$_is_agy" ] && echo agy || echo claude) can report back via cc-dispatch.sh send $caller_surface \"<message>\""
+if [ -n "$launch_failed" ]; then
+  _fail "$agent launch could not be sent to $ref"
+  echo "✗ $agent launch failed in $ref" >&2
+  exit 1
+fi
+if [ -n "$needs_trust" ]; then
+  result="Codex awaiting trust"
+  "$CC_SELF/cc-state" task-set-state "$abspath" blocked
+elif [ "$agent" = codex ] && [ -z "$tui" ]; then
+  result="Codex startup unconfirmed"
+elif [ -n "$rsmode" ]; then result="resume launch sent"
+elif [ -n "$prompt" ]; then result="initial prompt sent"
+elif [ "$agent" = claude ]; then result="idle ccteam"
+else result="idle $agent"; fi
+echo "✔ new tab : $ref  ${suuid:+uuid=$suuid  }cwd=$abspath  ($result)"
+[ -n "$caller_surface" ] && echo "✔ backchannel: the new $agent can report back via cc-dispatch.sh send ${csuuid:-$caller_surface} \"<message>\""
 exit 0
 ;;
 
@@ -1333,7 +1415,7 @@ if [ -n "${CC_CMUX_SESSIONS:-}" ]; then
 else
   castore="${CC_CMUX_AGY_SESSIONS:-$HOME/.cmuxterm/antigravity-hook-sessions.json}"
 fi
-self_uuid="$(_ccuc "${CC_CALLER_SURFACE_UUID:-${CMUX_SURFACE_ID:-}}")"
+self_uuid="$(_ccuc "$(_cc_caller_uuid)")"
 
 # ── ① board row (newest for this dir) → recorded identities ──
 # task-get answers "the newest row of this dir" under the same raw-or-canonical match the awk
@@ -1369,7 +1451,9 @@ while IFS=$'\t' read -r _cand_src cand_s _cand_o _cand_b; do
   [ -n "$tref" ] && { tuuid="$cand_s"; break; }
 done <<< "$("$CC_SELF/cc-state" tab-resolve "$cdir" 2>/dev/null)"
 [ -n "$tref" ] || tuuid=""
-if [ -z "$tref" ]; then
+if [ -z "$tref" ] && [ "$(_ccpick "$blargs" provider)" != codex ]; then
+  # Codex tabs require a recorded stable identity. Never close another
+  # agent's tab solely because it shares a directory with a Codex task.
   # fallback: cmux agent session stores (Claude + Antigravity) — newest session whose cwd IS this
   # dir (covers tabs the board predates, i.e. rows written before suuid existed)
   suuid_fb="$(python3 - "$ccan" "$cstore" "$castore" <<'PY' 2>/dev/null
@@ -1558,7 +1642,7 @@ echo "── opened tabs (cc-state dump tabs) ──"
 tabs_live="$(_cctabs_livemap)"
 tabs_part=""; _cctabs_partial "$tabs_live" && tabs_part=1
 _cctabs_prune "$tabs_live"
-tabs_self="$(_cctabs_uc "${CC_CALLER_SURFACE_UUID:-${CMUX_SURFACE_ID:-}}")"
+tabs_self="$(_cctabs_uc "$(_cc_caller_uuid)")"
 [ -n "$tabs_live" ] || echo "  ⚠ cmux unreachable — liveness unknown, nothing pruned"
 [ -n "$tabs_part" ] && echo "  ⚠ cmux workspace enumeration incomplete — liveness partial, nothing pruned (rows below print dead? rather than dead)"
 printf '%-12s  %-36s  %-6s  %-36s  %s\n' REF UUID STATE OWNER DIR
@@ -1583,7 +1667,7 @@ while IFS=$'\t' read -r t_u t_o t_d t_s t_ts; do
   [ -n "$tabs_self" ] && [ "$t_o" = "$tabs_self" ] && t_own="$t_o (self)"
   printf '%-12s  %-36s  %-6s  %-36s  %s\n' "$t_ref" "$t_u" "$t_state" "$t_own" "$t_d"
   tabs_n=$((tabs_n+1))
-done <<< "$("$CC_SELF/cc-state" tab-list ${tabs_all:+"--all"} 2>/dev/null)"
+done <<< "$(CC_CALLER_SURFACE_UUID="$tabs_self" "$CC_SELF/cc-state" tab-list ${tabs_all:+"--all"} 2>/dev/null)"
 if [ "$tabs_n" -eq 0 ]; then
   if [ -n "$tabs_all" ]; then echo "  (no tabs recorded)"
   else echo "  (no tabs opened by this session — cc-dispatch.sh tabs --all shows every row)"; fi
@@ -1752,9 +1836,9 @@ done <<< "$(printf '%s\n' "$task_rows")"
 # The state rewrites these used to do by hand (field-3/suuid refresh, sidecar sweep) are facade
 # verbs now: task-set-ref (same dir rule, same suuid swap, and it does NOT widen a 7-field
 # legacy row the way the old awk's $3=r OFS rebuild did) and task-clear-state.
-_ccres_parse(){ # $1 = launch-args field → _u/_p/_pm/_m globals; empty when absent/invalid.
+_ccres_parse(){ # $1 = launch-args field → _u/_p/_pm/_m/_su globals; empty when absent/invalid.
                 # model is composed LAST by the writer, so it may itself contain colons.
-  _u=""; _p=""; _pm=""; _m=""
+  _u=""; _p=""; _pm=""; _m=""; _su=""
   [ -n "$1" ] || return 0
   _pre="$1"
   case "$1" in
@@ -1763,6 +1847,7 @@ _ccres_parse(){ # $1 = launch-args field → _u/_p/_pm/_m globals; empty when ab
   _oifs="$IFS"; IFS=':'
   for _seg in $_pre; do
     case "$_seg" in
+      suuid=*)    _su="${_seg#suuid=}" ;;
       uuid=*)     _u="${_seg#uuid=}" ;;
       provider=*) _p="${_seg#provider=}" ;;
       pm=*)       _pm="${_seg#pm=}" ;;
@@ -1781,20 +1866,32 @@ _ccres_parse(){ # $1 = launch-args field → _u/_p/_pm/_m globals; empty when ab
 # "canon${US}dir${US}branch${US}task${US}action${US}ref-to-apply${US}launch-cmd" — the whole resume
 # chain keeps the US delimiter of the task_rows handoff above (F7: TAB collapses empty fields,
 # and a row with an empty surface ref would shift task/largs left and misread the uuid).
-plan=""; n_rest=0; n_re=0; n_live=0
+plan=""; n_rest=0; n_re=0; n_live=0; n_failed=0
 while IFS="$US" read -r c r_dir r_br r_ref r_task r_largs; do
   [ -n "$c" ] || continue
   _ccres_parse "$r_largs"
   live_ref=""
-  if [ -n "$_u" ] && [ -n "$cand" ]; then      # (a) recorded uuid == store key (strongest match)
+  if [ "$_p" = codex ]; then
+    # Match a stable id, never the focused tab, recycled short refs, or
+    # a Claude/agy session in the same directory.
+    if ! [[ "$_u" =~ ^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$ ]]; then _u=""; fi
+    found="$(python3 "$CC_SELF/cc-codex.py" find "$c" "$_su" "$_u")"
+    if [ -n "$found" ]; then
+      _su="${found%%$'\t'*}"; _u="${found#*$'\t'}"
+    fi
+    case "$_su" in
+      ""|*[!A-Fa-f0-9-]*) ;;
+      *) live_ref="$(printf '%s\n' "$live_pairs" | awk -F'\t' -v id="$_su" '$1 == toupper(id) {print $2; exit}')" ;;
+    esac
+  elif [ -n "$_u" ] && [ -n "$cand" ]; then      # (a) recorded uuid == store key (strongest match)
     live_ref="$(printf '%s\n' "$cand" | awk -F'\t' -v s="$_u" '$3==s{r=$2} END{print r}')"
   fi
-  if [ -z "$live_ref" ] && [ -n "$cand" ]; then # (b) newest live session in that canonical dir
+  if [ "$_p" != codex ] && [ -z "$live_ref" ] && [ -n "$cand" ]; then # (b) newest live session in that canonical dir
     live_ref="$(printf '%s\n' "$cand" | awk -F'\t' -v d="$c" '$1==d{r=$2} END{print r}')"
   fi
   if [ -n "$live_ref" ]; then
     act="restored"
-    [ "$_p" != "" ] && [ "$_p" != "anthropic" ] && [ "$_p" != "agy" ] && act="restored-warn"
+    [ "$_p" != "" ] && [ "$_p" != "anthropic" ] && [ "$_p" != "agy" ] && [ "$_p" != codex ] && act="restored-warn"
     # refresh BOTH the short ref and the recorded surface uuid — a restored tab is a NEW surface
     live_uuid="$(printf '%s\n' "$live_pairs" | awk -F'\t' -v r="$live_ref" '$2==r{print $1; exit}')"
     "$CC_SELF/cc-state" task-set-ref "$c" "$live_ref" "$live_uuid"
@@ -1804,15 +1901,18 @@ while IFS="$US" read -r c r_dir r_br r_ref r_task r_largs; do
     n_rest=$((n_rest+1))
     continue
   fi
-  if [ -n "$r_ref" ] && printf '%s\n' "$live_pairs" | awk -F'\t' -v r="$r_ref" '$2==r{f=1} END{exit f?0:1}'; then
+  if [ "$_p" != codex ] && [ -n "$r_ref" ] && printf '%s\n' "$live_pairs" | awk -F'\t' -v r="$r_ref" '$2==r{f=1} END{exit f?0:1}'; then
     plan="${plan}${c}${US}${r_dir}${US}${r_br}${US}${r_task}${US}already-live${US}${r_ref}
 "
     n_live=$((n_live+1))
     continue
   fi
-  # (c) no tab anywhere → reopen with the recorded args (agy uses --conversation <id> or --continue;
-  # claude degrades to idle ccteam when no uuid was recorded)
-  if [ "$_p" = "agy" ]; then
+  # (c) Reopen in the recorded runner. Codex and Claude open idle when no session is known.
+  if [ "$_p" = codex ]; then
+    lcmd="$(_cc_codex_cmd "$_pm" "$_m" "$_u")"
+    act=reopen
+    [ -n "$_u" ] || act=reopen-idle
+  elif [ "$_p" = "agy" ]; then
     agy_cid="$_u"
     if [ -z "$agy_cid" ] && [ -n "$agy_sess_map" ]; then
       agy_cid="$(printf '%s\n' "$agy_sess_map" | awk -F'\t' -v d="$c" '$1==d{s=$2} END{print s}')"
@@ -1860,7 +1960,11 @@ disp(){ case "$1" in
     restored)      echo "$2" ;;
     restored-warn) echo "$2 (⚠ native restore is provider-blind — if env was lost, close the tab and rerun gwt-resume)" ;;
     reopen)        echo "↻ re-open: $3" ;;
-    reopen-idle)   echo "⚠ no recorded session → idle ccteam (row predates gwt-resume recording)" ;;
+    reopen-idle)
+      case "$3" in
+        "cmux codex-teams "*) echo "⚠ no matching thread → idle codex ($3)" ;;
+        *) echo "⚠ no recorded session → idle ccteam (row predates gwt-resume recording)" ;;
+      esac ;;
     already-live)  echo "✔ already live: $2" ;;
   esac; }
 res_list=""
@@ -1883,7 +1987,7 @@ if [ "$n_re" -gt 0 ]; then
     # HARD INVARIANT: $r_dir is the board's RECORDED dir string, passed VERBATIM to surface
     # (--working-directory); never re-resolved from repo/branch — claude keys project identity
     # on the exact path string.
-    out="$(CC_WT_LAUNCH_CMD="$r_cmd" "$CC_SELF/cc-dispatch.sh" surface "$r_dir" "")"
+    out="$(CC_WT_LAUNCH_CMD="$r_cmd" "$CC_SELF/cc-dispatch.sh" surface "$r_dir" "")" || out=""
     newref="$(printf '%s\n' "$out" | grep -oE 'surface:[0-9]+' | head -1)"
     # the reopened tab's STABLE uuid (surface prints it; a fresh join covers older output forms)
     newuuid="$(printf '%s\n' "$out" | awk 'match($0,/uuid=[0-9A-Fa-f-]+/){print substr($0,RSTART+5,RLENGTH-5); exit}')"
@@ -1891,12 +1995,29 @@ if [ "$n_re" -gt 0 ]; then
       | awk -v r="$newref" 'NF>=2 && $1==r{print $2; exit}')"
     if [ -n "$newref" ]; then
       "$CC_SELF/cc-state" task-set-ref "$c" "$newref" "$newuuid"
+      case "$out" in
+        *"(Codex awaiting trust)"*|*"(Codex startup unconfirmed)"*)
+          echo "⚠ $r_br → $newref  (${out##*cwd=})"
+          continue ;;
+      esac
       "$CC_SELF/cc-state" task-clear-state "$c"
-      echo "✔ $r_br → $newref  ($([ "$r_act" = "reopen-idle" ] && echo "idle ccteam — no session recorded" || echo "resumed: $r_cmd"))"
+      if [ "$r_act" = reopen-idle ]; then
+        case "$r_cmd" in
+          "cmux codex-teams "*) echo "✔ $r_br → $newref  (idle codex — no matching thread)" ;;
+          *) echo "✔ $r_br → $newref  (idle ccteam — no session recorded)" ;;
+        esac
+      else
+        echo "✔ $r_br → $newref  (resumed: $r_cmd)"
+      fi
     else
-      echo "⚠ $r_br: surface failed to open a tab for $r_dir (see cc-failures.log)"
+      n_failed=$((n_failed+1))
+      echo "⚠ $r_br: failed to reopen $r_dir (see cc-failures.log)" >&2
     fi
   done <<< "$(printf '%s\n' "$plan")"
+fi
+if [ "$n_failed" -gt 0 ]; then
+  echo "✗ resume: $n_failed of $n_re reopens failed" >&2
+  exit 1
 fi
 echo "✔ resume done: $n_rest restored natively, $n_live already live, $n_re re-opened by us"
 exit 0
@@ -1968,5 +2089,5 @@ _cc_commit_gate "$1" "$2"; exit $?
 ;;
 
 *)
-  echo "usage: cc-dispatch.sh wt-claude <name> <prompt> [--prefix <p>] [--base <b>] | surface <path> [prompt] | send <surface-ref> \"<text>\" | calibrate <surface-ref> [label] | close <worktree-dir> | tabs [--all] | resume [--all] | workspace <path> [name] [focus] | commit-gate mount|unmount <dir>" >&2; exit 2 ;;
+  echo "usage: cc-dispatch.sh wt-claude <name> <prompt> [--prefix <p>] [--base <b>] [--agent codex|claude|agy] | surface <path> [prompt] | send <surface-ref> \"<text>\" | calibrate <surface-ref> [label] | close <worktree-dir> | tabs [--all] | resume [--all] | workspace <path> [name] [focus] | commit-gate mount|unmount <dir>" >&2; exit 2 ;;
 esac

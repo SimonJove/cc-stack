@@ -6139,6 +6139,9 @@ rm -rf "$A40"
 unset CC_FAKE_LOG CC_FAKE_SCREEN
 cc_sandbox_ledgers
 
+echo "== 41. Codex dispatch, backchannel, board and resume =="
+python3 "$CC/tests/codex.py" && ok "Codex integration" || no "Codex integration" failed passed
+
 echo "== syntax =="
 for s in "$CC"/*.sh "$CC"/hooks/*.sh; do bash -n "$s" && : || { echo "  ✗ syntax $s"; fail=$((fail+1)); }; done
 zsh -n "$CC/worktree.zsh" && ok "worktree.zsh syntax" || { no "worktree.zsh syntax" x x; }

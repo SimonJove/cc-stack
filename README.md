@@ -1,6 +1,9 @@
-# cc-stack — cmux + Claude Code + git worktree parallel dev stack
+# cc-stack — parallel development with cmux and Git worktrees
 
-A workflow for developing projects with **Claude Code** inside the **cmux** terminal. The core capability: **let the main Claude spin any task off into an isolated worktree sub-task with one sentence — it opens a new tab, starts a parallel claude in it, and (in plan mode) presents a plan for your approval before editing code**, while you (the main session) stay put and keep working.
+Run a campaign from **Codex or Claude Code** in cmux. Each sub-task gets a Git worktree and a
+background tab running Codex, Claude Code or Antigravity. The child reports back to its parent
+and marks its branch ready for review. See [Codex parent and Codex children](#codex-parent-and-codex-children)
+for an all-Codex campaign.
 
 Around that: a task board (`gwt-status`), lifecycle management (`gwt-*`), a one-command installer (`install.sh`), and remote/low-bandwidth fallback channels.
 
@@ -33,7 +36,10 @@ Around that: a task board (`gwt-status`), lifecycle management (`gwt-*`), a one-
 
 ## Quick start / install
 
-Prereq: cmux ([cmux.com](https://cmux.com)) and Claude Code installed. The installer is **idempotent, re-runnable, and backs up before changing anything** (`*.bak.<timestamp>`). It installs into a target dir (default `~/.config/cc-stack`) and configures the environment.
+Install [cmux](https://cmux.com) and the CLI for each agent you plan to run. For an all-Codex
+campaign, use Codex CLI and a cmux build with `codex-teams`. The installer configures the
+target directory (default `~/.config/cc-stack`) and backs up changed configuration files
+as `*.bak.<timestamp>`. You can rerun it after updating the checkout.
 
 ### Option A: install from GitHub with one command (recommended)
 
@@ -64,11 +70,47 @@ cd ~/Desktop/cc-stack && ./install.sh                                     # guid
 **Options**: `--dir <path>`, `--repo <url>`, `--yes` (non-interactive), `--dry-run` (preview only), `--cmux`.
 Matching env vars: `CC_STACK_DIR` / `CC_STACK_REPO`.
 
-**After installing**: open a new terminal (or `source <target-dir>/worktree.zsh`), then start a new claude session. After editing cc-stack, run `gwt-test`.
+**After installing**: open a new terminal (or `source <target-dir>/worktree.zsh`), then start a new agent session. After editing cc-stack, run `gwt-test`.
 
 ---
 
 ## Core: worktree parallel sub-tasks
+
+### Codex parent and Codex children
+
+Start Codex in cmux on a campaign branch. To start a new campaign from the current checkout,
+create its branch first. Skip the first command if you are already on the campaign branch.
+
+```bash
+git switch -c feature/search
+cmux codex-teams
+```
+
+Ask Codex to dispatch each task with `--agent codex`. For example, the parent runs
+
+```bash
+~/.config/cc-stack/cc-dispatch.sh wt-claude indexing "Implement the index and test it" --base feature/search --agent codex
+```
+
+The dispatcher keeps its historical name. It creates a worktree on `feat/indexing` and records
+`feature/search` as the merge target. For a nested task use its immediate parent, such as
+`--base feat/indexing`. Check the printed merge target. Codex calls this dispatcher explicitly.
+The Claude Code hook for `git worktree add` does not run in Codex.
+
+- **Selection.** `--agent codex`, `--agent agy` or `--agent claude` chooses a runner for one task.
+  The flag takes priority over `CC_WT_PROVIDER` and then `gwt-provider`. The Claude option selects
+  the default Claude backend. `gwt-provider codex` sets the default for future tasks.
+- **Execution.** Install Codex CLI and use cmux with `codex-teams`. The child uses
+  `--sandbox workspace-write --ask-for-approval on-request`. Set `CC_WT_PERMISSION_MODE=plan`
+  for a read-only investigation. Other modes keep the workspace sandbox. Approve any directory
+  trust prompt in the child tab. The dispatcher leaves Codex trust settings unchanged.
+- **Reporting.** The brief includes the parent surface UUID for `cc-dispatch.sh send` and the
+  path to `gwt-done`. If the sandbox blocks cmux or shared Git metadata, request approval for
+  that command. The board labels Codex tasks and uses cmux hook records for their activity.
+- **Recovery.** The launcher records the Codex thread ID when available. `gwt-resume` checks the
+  recorded thread or an unambiguous match for the worktree and surface UUID in
+  `~/.cmuxterm/codex-hook-sessions.json`. Missing or ambiguous matches open an idle Codex tab
+  with the recorded model and permissions. No previous prompt is replayed.
 
 ### How to use (from the main Claude)
 
@@ -133,8 +175,9 @@ merged-at timestamp) — `gwt-log` renders that archive with the same columns an
 
 ### Sub-task agent status: working / idle / blocked
 
-`gwt-status` shows a **STATUS** column per sub-task. It is driven by Claude Code **hooks**, not by the
-model: `install.sh` registers `cc-hooks.sh status` for `UserPromptSubmit` / `Stop` / `Notification`, and
+`gwt-status` shows a **STATUS** column per sub-task. Codex rows use cmux's local Codex hook
+records for the matching worktree and tab. For Claude Code, `install.sh` registers
+`cc-hooks.sh status` for `UserPromptSubmit` / `Stop` / `Notification`, and
 the hook writes a tiny sidecar row (`worktree-status.tsv`, joined on dir) — **zero model cooperation,
 zero token cost**. Only dirs already on the task board get rows, so the main session and unrelated
 projects never write anything.
@@ -155,7 +198,10 @@ whose dir no longer exists).
 ### After a cmux crash/restart: `gwt-resume`
 
 When cmux dies and comes back, sub-task tabs are gone but their worktrees, branches and board rows
-survive. `gwt-resume [--all]` rebuilds the tabs — **same sessions, same providers, same dirs**:
+survive. `gwt-resume [--all]` rebuilds the tabs using the recorded provider and directory.
+For Codex, see [thread matching and recovery](#codex-parent-and-codex-children).
+
+#### Claude Code recovery
 
 1. **cmux native restore first** (`cmux restore-session`) — fail-soft: nothing to restore just
    continues to the next step;
@@ -224,7 +270,7 @@ ccteam --teammate-mode auto  # one-off: named teammates get their own split pane
 
 ### git worktree sub-tasks
 ```
-gwt-claude <name> "<prompt>"   # build worktree + new tab running claude (plan) + send prompt (manual spawn)
+gwt-claude <name> "<prompt>" --base <parent> [--agent codex|claude|agy]  # one task
 gwt-new <name>                 # build worktree and cd into it (opens an empty workspace, no claude)
 gwt-adopt <branch> [--into <parent>] [--no-worktree]  # enroll an EXISTING branch into the tree: record its
                                #   merge parent (→ shows in gwt-tree, mergeable via gwt-merge/gwt-collect) and,
@@ -247,7 +293,7 @@ gwt-rm <name> [--branch] [--close] [--force]
                                #   single destructive switch and covers the working tree and the branch alike
 gwt-prune                      # compact the task list (drop dead records + keep newest per dir)
 gwt-clean                      # git worktree prune + show current state
-gwt-provider <name>            # set AI provider/runner for NEW sub-tasks: kimi|glm|agy|anthropic (existing unchanged); no arg lists current + available
+gwt-provider <name>            # set AI provider/runner for NEW sub-tasks: kimi|glm|agy|codex|anthropic (existing unchanged); no arg lists current + available
 gwt-help                       # command cheatsheet
 gwt-test                       # run the smoke test (self-check for regressions after editing cc-stack)
 ```
@@ -261,8 +307,9 @@ gwt-test                       # run the smoke test (self-check for regressions 
 When your main provider gets rate-limited mid-session, switch which provider cc-stack uses to start **new** sub-tasks. Already-running sub-tasks keep their launch-time provider (env is process-local), so nothing in flight is disturbed.
 
 ```
-gwt-provider               # show current provider + available (e.g. glm, kimi, agy, anthropic)
+gwt-provider               # show current provider + available (e.g. glm, kimi, agy, codex, anthropic)
 gwt-provider kimi          # NEW sub-tasks now start on the kimi provider
+gwt-provider codex         # NEW sub-tasks now start with Codex CLI in cmux
 gwt-provider agy           # NEW sub-tasks now start with Antigravity CLI (`agy --mode ... -i ...`)
 gwt-provider anthropic     # back to default
 ```
@@ -275,6 +322,7 @@ Claude providers (`kimi` / `glm` / `anthropic`) still launch in **team mode** (`
 
 | Variable | Default | Purpose |
 |---|---|---|
+| `CC_WT_PROVIDER` | configured provider | Per-dispatch override for the explicit dispatcher, including `codex` and `agy`. |
 | `CC_WT_PROMPT` | (none) | The **first message** for the sub-task when creating a worktree; multi-line supported. **It is what turns a `git worktree add` into a dispatch**: without it the hook opens no tab at all and skips silently (`gwt-claude` / `gwt-resume` still open tabs on their own). |
 | `CC_WT_PERMISSION_MODE` | `auto` | The sub-task claude's `--permission-mode`. Set `plan` for the plan-first approval gate. Also accepted as a **prefix token on the `git worktree add` line** (the hook parses it out of the command text, like `CC_WT_PROMPT` — an env prefix alone never reaches the hook process). Whitelist: `plan` `auto` `acceptEdits` `bypassPermissions` `manual` `dontAsk`; anything else falls back to `auto`. |
 | `CC_WT_PRETRUST` | `1` | Whether to pre-trust the worktree dir (skip the trust prompt). Set `0` to disable (falls back to screen-scrape confirmation). |
@@ -387,7 +435,8 @@ cc-worktree-shared.sh        # shared test corpus (CC_WT_SHARE): seed into a new
 cc-trust.sh                  # pre-authorize/revoke trust for a dir (edits ~/.claude.json, atomic write, only adds/removes pure-trust signatures)
 hooks/git-pre-commit.sh      # THE commit gate: git's own pre-commit hook. Mounted per REPO into .git/hooks (shared by every linked worktree) by cc-dispatch.sh surface/workspace and by install.sh step 4b. Blocks a commit made inside .claude/worktrees/ or .worktrees/ unless the parent granted it (touch <worktree>/.commit-authorized — one grant, one commit, consumed on use); the primary checkout is untouched. A pre-commit that was already there is preserved as pre-commit.cc-stack-orig and still runs; core.hooksPath is never set (it would silently disable the project's own hooks) and a repo that uses one is refused, loudly. `cc-dispatch.sh commit-gate unmount <dir>` reverses it. `--no-verify` bypasses it by design — this stops a slip, it is not a security boundary
 claude-rules.md              # single source of the global CLAUDE.md worktree rules (install syncs it into the managed block)
-codex-rules.md               # compact Codex-main rules; install syncs them into the managed block in ~/.codex/AGENTS.md
+cc-codex.py                  # read-only Codex thread lookup and board status from cmux hook records
+codex-rules.md               # Codex parent and child rules; install syncs them into the managed block in ~/.codex/AGENTS.md
 AGENTS.md                    # repository-local guidance for developing cc-stack — the single source, read by every agent
 CLAUDE.md                    # thin pointer that imports AGENTS.md, so a Claude session gets the same repo rules Codex does
 install.sh                   # one-command install/repair (idempotent/backs up; --dry-run / --cmux)

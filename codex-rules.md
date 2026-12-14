@@ -1,6 +1,6 @@
 # cc-stack worktree orchestration (Codex main session)
 
-When the user asks to create/open a worktree, delegate work in parallel, or start a Claude Code
+When the user asks to create/open a worktree, delegate work in parallel, or start an agent
 sub-task, use cc-stack's explicit dispatcher:
 
 ```bash
@@ -17,9 +17,14 @@ sub-task, use cc-stack's explicit dispatcher:
   user for its name when needed.
 - Before the first dispatch in a repo, make sure `/.claude/worktrees/` is in its root `.gitignore`
   — worktree contents must not pollute git status.
-- The child worktree intentionally runs Claude Code. Codex remains the parent/orchestrator. The
-  child starts in `--permission-mode auto`; a dispatch that must present a plan first carries
-  `CC_WT_PERMISSION_MODE=plan` in the environment of the `wt-claude` call.
+- When the user wants Codex children, append `--agent codex` on **each** dispatch, including
+  nested tasks. Otherwise honor the configured provider. `--agent claude` and `--agent agy` select
+  the other runners for a single task. Do not change the global default for a single campaign.
+- For a plan-first task set `CC_WT_PERMISSION_MODE=plan` on the dispatcher. Codex starts read-only
+  in plan mode and uses workspace-write otherwise. A pending trust prompt needs human attention.
+- As a child, work only in the assigned worktree, report via the supplied `cc-dispatch.sh send`
+  command, then run `~/.config/cc-stack/gwt-done` when complete. Request escalation for the
+  specific command if the sandbox denies access to the cmux socket or shared Git configuration.
 - Use `bash ~/.config/cc-stack/cc-board.sh` for the task board. Most other `gwt-*` commands are zsh
   functions, so from a non-interactive tool shell run, for example:
   `zsh -lc 'source ~/.config/cc-stack/worktree.zsh; gwt-tree'`.

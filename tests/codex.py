@@ -1,0 +1,311 @@
+"""End-to-end dispatcher checks with real Git and cc-state, and a private cmux stub."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+STACK = Path(__file__).resolve().parents[1]
+PARENT = "AAAAAAAA-1111-1111-1111-AAAAAAAAAAAA"
+CHILD = "BBBBBBBB-2222-2222-2222-BBBBBBBBBBBB"
+SESSION = "cccccccc-3333-3333-3333-cccccccccccc"
+BRIEF = "Read the docs\nKeep $(echo literal) and 'quotes' intact"
+
+CMUX = r"""#!/bin/bash
+echo "$*" >> "$HOME/log"
+case "$1" in
+  ping|restore-session|move-surface|notify) exit 0 ;;
+  identify)
+    if [[ "$CMUX_WORKSPACE_ID" == "workspace:4" && "$CMUX_SURFACE_ID" == "$PARENT" ]]; then
+      echo '{"caller":{"workspace_ref":"workspace:4","surface_ref":"surface:7","pane_ref":"pane:5"}}'
+    else echo '{"caller":null}'; fi ;;
+  new-surface) echo "OK surface:8 ($CHILD) pane:5 (p) workspace:4 (w)" ;;
+  list-workspaces) echo '* workspace:4 test' ;;
+  list-pane-surfaces) cat "$HOME/live" ;;
+  read-screen)
+    echo RDY22
+    if [ -f "$HOME/draft" ]; then echo "› human draft"; mv "$HOME/draft" "$HOME/held"
+    elif [ -f "$HOME/dialog" ]; then echo "Do you trust the contents of this directory?"
+    else echo "› Ask Codex to do anything"; echo "? for shortcuts"; fi ;;
+  send)
+    [ -e "$HOME/draft" ] && touch "$HOME/collision"
+    case "$4" in
+      "cmux codex-teams "*)
+        [ -e "$HOME/reject" ] && exit 1
+        zsh -fc "$4" ;;
+    esac ;;
+  codex-teams) shift; printf '%s\0' "$@" > "$HOME/args" ;;
+  send-key) echo "$*" >> "$HOME/keys" ;;
+esac
+exit 0
+"""
+
+
+class Codex(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = h = Path(temp.name).resolve()
+        self.repo = h / "repo"
+        self.repo.mkdir()
+        (h / ".config").mkdir()
+        (h / ".config/cc-stack").symlink_to(STACK)
+        (h / "bin").mkdir()
+        (h / "live").touch()
+        self.store = h / "codex.json"
+        self.env = dict(HOME=str(h), TMPDIR=str(h), PATH=str(h / "bin") + ":" + os.environ["PATH"],
+                        CC_STATE_DB=str(h / "test.db"), CC_LAUNCH_FILE=str(h / "provider"),
+                        CC_SEND_FAILLOG=str(h / "failures"), CC_TRUST_CFG_OVERRIDE=str(h / "trust"),
+                        CC_CMUX_SESSIONS=str(h / "claude.json"), CC_CMUX_CODEX_SESSIONS=str(self.store),
+                        CC_WT_SHARE="", CC_RESUME_SETTLE="0", CC_SEND_VERIFY_SEC="0.01",
+                        CMUX_WORKSPACE_ID="workspace:4", CMUX_SURFACE_ID=PARENT,
+                        CHILD=CHILD, PARENT=PARENT, LC_ALL="en_US.UTF-8")
+        for name, script in (("cmux", CMUX), ("codex", "#!/bin/sh\nexit 99\n"),
+                             ("sleep", "#!/bin/sh\nexit 0\n")):
+            f = h / "bin" / name
+            f.write_text(script)
+            f.chmod(0o755)
+        self.call("git", "init", "-q", "-b", "campaign")
+        self.call("git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                  "commit", "-qm", "fixture", "--allow-empty")
+        (self.repo / ".claude").mkdir()
+        (self.repo / "AGENTS.md").write_text("project instructions")
+        (self.repo / ".agents").mkdir()
+        (self.repo / ".agents/skill").write_text("project skill")
+        self.wt = self.repo / ".claude/worktrees/line"
+
+    def call(self, *args, ok=True, cwd=None, **env):
+        result = subprocess.run(args, env={**self.env, **env}, cwd=cwd or self.repo, capture_output=True,
+                                text=True, timeout=20)
+        if ok:
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result
+
+    def dispatch(self, *args, **kw):
+        return self.call(STACK / "cc-dispatch.sh", *args, **kw)
+
+    def row(self, directory):
+        return self.call(STACK / "cc-state", "task-get", directory).stdout.rstrip("\n").split("\t")
+
+    def args(self):
+        log = (self.home / "log").read_text()
+        self.assertTrue((self.home / "args").exists(), log)
+        return (self.home / "args").read_bytes().decode().split("\0")[:-1]
+
+    def test_provider(self):
+        self.call("zsh", "-fc", 'source "$1"; gwt-provider codex', "zsh", STACK / "worktree.zsh")
+        self.assertEqual((self.home / "provider").read_text().strip(), "codex")
+        self.dispatch("surface", self.repo, BRIEF)
+        self.assertIn("workspace-write", self.args())
+
+    def test_explicit_campaign_dispatch(self):
+        (self.home / "provider").write_text("agy\n")
+        self.dispatch("wt-claude", "line", BRIEF, "--base", "campaign", "--agent", "codex",
+                      CC_WT_MODEL="test-model")
+        args = self.args()
+        self.assertEqual(args[:-1], ["--sandbox", "workspace-write", "--ask-for-approval",
+                                     "on-request", "--model", "test-model", "--"])
+        self.assertTrue(args[-1].startswith(BRIEF))
+        for fragment in ("AGENTS.md", "gwt-done", "cc-dispatch.sh send", PARENT, "authorization"):
+            self.assertIn(fragment, args[-1])
+        self.assertEqual(self.row(self.wt)[4:5], ["surface:7"])
+        self.assertEqual(self.row(self.wt)[6:], ["campaign", "provider=codex:pm=auto:csuuid=" +
+                                                 PARENT + ":suuid=" + CHILD + ":model=test-model"])
+        self.assertEqual((self.wt / "AGENTS.md").read_text(), "project instructions")
+        self.assertEqual((self.wt / ".agents/skill").read_text(), "project skill")
+        self.assertFalse((self.home / "trust").exists())
+        self.assertEqual((self.home / "provider").read_text(), "agy\n")
+
+    def test_nested_codex_reports_to_its_direct_parent(self):
+        (self.home / "provider").write_text("agy\n")
+        self.dispatch("wt-claude", "line", BRIEF, "--base", "campaign", "--agent", "codex")
+        grandchild = "DDDDDDDD-4444-4444-4444-DDDDDDDDDDDD"
+        self.dispatch("wt-claude", "nested", BRIEF, "--base", "feat/line", "--agent", "codex",
+                      cwd=self.wt, CMUX_SURFACE_ID=CHILD, PARENT=CHILD, CHILD=grandchild)
+        nested = self.wt.parent / "nested"
+        self.assertIn("cc-dispatch.sh send " + CHILD, self.args()[-1])
+        self.assertEqual(self.row(nested)[6:], ["feat/line", "provider=codex:pm=auto:csuuid=" +
+                                                CHILD + ":suuid=" + grandchild])
+        self.assertEqual(self.row(self.wt)[6], "campaign")
+        self.assertEqual(self.call("git", "config", "--get", "branch.feat/nested.ccMergeInto").stdout.strip(),
+                         "feat/line")
+        self.call(STACK / "gwt-done", cwd=nested)
+        self.assertEqual(self.call("git", "config", "--get", "branch.feat/nested.ccDone").stdout.strip(), "true")
+        self.assertNotEqual(self.call("git", "config", "--get", "branch.feat/line.ccDone", ok=False).returncode, 0)
+        self.assertEqual((self.home / "provider").read_text(), "agy\n")
+
+    def test_plan_and_untrusted_directory(self):
+        (self.home / "dialog").touch()
+        out = self.dispatch("surface", self.repo, BRIEF, CC_WT_PROVIDER="codex",
+                            CC_WT_PERMISSION_MODE="plan", CC_WT_SESSION_ID=SESSION)
+        self.assertEqual(self.args()[:-1], ["--sandbox", "read-only", "--ask-for-approval", "on-request", "--"])
+        self.assertIn("plan", self.args()[-1])
+        self.assertIn("trust", (out.stderr + out.stdout).lower())
+        self.assertEqual(len((self.home / "keys").read_text().splitlines()), 2)
+        self.assertNotIn("uuid=" + SESSION, self.row(self.repo)[7])
+
+    def test_bad_agent_rejected_before_worktree(self):
+        r = self.dispatch("wt-claude", "line", BRIEF, "--base", "campaign", "--agent", "bogus", ok=False)
+        self.assertEqual(r.returncode, 2)
+        self.assertFalse((self.repo / ".gitignore").exists())
+        self.assertFalse(self.wt.exists())
+
+    def test_launch_failure_is_visible(self):
+        (self.home / "reject").touch()
+        r = self.dispatch("surface", self.repo, BRIEF, CC_WT_PROVIDER="codex", ok=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn("initial prompt sent", r.stdout)
+
+    def test_draft_is_protected(self):
+        (self.home / "draft").touch()
+        self.dispatch("send", PARENT, "done")
+        self.assertFalse((self.home / "collision").exists())
+        self.assertGreaterEqual((self.home / "log").read_text().count("read-screen"), 3)
+        self.assertFalse((self.home / "failures").exists())
+
+    def test_filtered_caller_is_pinned(self):
+        ps = self.home / "bin/ps"
+        ps.write_text("""#!/bin/sh
+case "$*" in
+  "-o ppid="*) echo 98760 ;;
+  "-o comm="*) echo /bin/codex ;;
+  "eww "*) echo "codex CMUX_WORKSPACE_ID=workspace:4 CMUX_SURFACE_ID=$PARENT" ;;
+esac
+""")
+        ps.chmod(0o755)
+        self.dispatch("surface", self.repo, BRIEF, CMUX_SURFACE_ID="", CMUX_WORKSPACE_ID="",
+                      CC_WT_PROVIDER="codex")
+        self.assertEqual(self.row(self.repo)[4], "surface:7")
+        self.assertIn("--workspace workspace:4 --pane pane:5", (self.home / "log").read_text())
+        self.assertIn("cc-dispatch.sh send " + PARENT, self.args()[-1])
+
+        (self.home / "live").write_text("* surface:8\t" + CHILD + "\tline\n")
+        self.call(STACK / "cc-state", "tab-add", SESSION, CHILD, self.repo, "")
+        with (self.home / "live").open("a") as f:
+            f.write("  surface:9\t" + SESSION + "\tforeign\n")
+        listing = self.dispatch("tabs", CMUX_SURFACE_ID="", CMUX_WORKSPACE_ID="")
+        self.assertNotIn("surface:9", listing.stdout)
+        self.assertIn(CHILD, listing.stdout)
+        self.assertIn("(self)", listing.stdout)
+
+    def test_missing_cli_stops_before_worktree(self):
+        (self.home / "bin/codex").unlink()
+        r = self.dispatch("wt-claude", "line", BRIEF, "--base", "campaign", "--agent", "codex",
+                          PATH=str(self.home / "bin") + ":/usr/bin:/bin", ok=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("Codex CLI unavailable", r.stderr)
+        self.assertFalse(self.wt.exists())
+
+    def test_resume_failure_is_visible(self):
+        self.seed()
+        (self.home / "reject").touch()
+        result = self.dispatch("resume", "--all", ok=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("1 re-opened by us", result.stdout)
+        self.assertEqual(self.row(self.repo)[2], "surface:88")
+
+    def test_stale_codex_does_not_close_unrelated_claude(self):
+        self.dispatch("wt-claude", "line", BRIEF, "--base", "campaign", "--agent", "codex")
+        other = "dddddddd-3333-3333-3333-dddddddddddd"
+        (self.home / "claude.json").write_text(json.dumps({"sessions": {
+            SESSION: dict(surfaceId=other, cwd=str(self.wt))}}))
+        (self.home / "live").write_text("* surface:8\t" + other + "\tother\n")
+        self.dispatch("close", self.wt)
+        self.assertNotIn("close-surface", (self.home / "log").read_text())
+
+    def test_wrong_session_is_not_replayed(self):
+        self.seed()
+        entry = json.loads(self.store.read_text())
+        entry["sessions"][SESSION]["surfaceId"] = PARENT
+        self.store.write_text(json.dumps(entry))
+        (self.home / "claude.json").write_text(json.dumps(entry))
+        (self.home / "live").write_text("* surface:88\t" + PARENT + "\tother\n")
+        result = self.dispatch("resume", "--all")
+        self.assertIn("idle codex", result.stdout.lower())
+        self.assertNotIn("resume", self.args())
+
+    def seed(self, session=True):
+        self.call(STACK / "cc-state", "task-add", self.repo, "", "surface:88", "check", "campaign")
+        self.call(STACK / "cc-state", "task-set-launch", self.repo, "surface:7",
+                  "provider=codex:pm=plan:csuuid=" + PARENT + ":suuid=" + CHILD + ":model=test-model")
+        if session:
+            self.store.write_text(json.dumps({"sessions": {SESSION: dict(sessionId=SESSION, surfaceId=CHILD,
+                updatedAt=1700000000, runtimeStatus="running", hookEventName="UserPromptSubmit", cwd=str(self.repo))}}))
+
+    def test_ambiguous_threads_do_not_pick_the_latest(self):
+        self.seed()
+        data = json.loads(self.store.read_text())
+        other = "eeeeeeee-3333-3333-3333-eeeeeeeeeeee"
+        data["sessions"][other] = dict(sessionId=other, surfaceId=CHILD, cwd=str(self.repo), updatedAt=1800000000)
+        self.store.write_text(json.dumps(data))
+        self.dispatch("resume", "--all")
+        self.assertNotIn("resume", self.args())
+
+    def test_capture_real_thread_for_offline_resume(self):
+        self.store.write_text(json.dumps({"sessions": {SESSION: dict(surfaceId=CHILD, cwd=str(self.repo))}}))
+        self.dispatch("surface", self.repo, BRIEF, CC_WT_PROVIDER="codex")
+        self.assertIn("uuid=" + SESSION + ":provider=codex", self.row(self.repo)[7])
+        self.store.unlink()
+        self.dispatch("resume", "--all")
+        self.assertEqual(self.args()[:2], ["resume", SESSION])
+
+    def test_hook_can_arrive_after_the_tui(self):
+        # cmux may render the composer before it publishes UserPromptSubmit.
+        (self.home / "pending").write_text(json.dumps({"sessions": {
+            SESSION: dict(surfaceId=CHILD, cwd=str(self.repo))}}))
+        (self.home / "bin/sleep").write_text("""#!/bin/sh
+if [ -f "$HOME/args" ] && [ -f "$HOME/pending" ]; then
+    mv "$HOME/pending" "$CC_CMUX_CODEX_SESSIONS"
+fi
+""")
+        self.dispatch("surface", self.repo, BRIEF, CC_WT_PROVIDER="codex")
+        self.assertIn("uuid=" + SESSION + ":provider=codex", self.row(self.repo)[7])
+        self.store.unlink()
+        self.dispatch("resume", "--all")
+        self.assertEqual(self.args()[:2], ["resume", SESSION])
+
+    def test_resume_exact_thread(self):
+        self.seed()
+        self.dispatch("resume", "--all")
+        self.assertEqual(self.args(), ["resume", SESSION, "--sandbox", "read-only",
+                                       "--ask-for-approval", "on-request", "--model", "test-model"])
+
+    def test_resume_missing_thread_opens_idle_codex(self):
+        self.seed(False)
+        result = self.dispatch("resume", "--all")
+        self.assertIn("idle codex", result.stdout.lower())
+        self.assertEqual(self.args(), ["--sandbox", "read-only", "--ask-for-approval",
+                                       "on-request", "--model", "test-model"])
+
+    def test_native_restore_and_status(self):
+        self.seed()
+        (self.home / "live").write_text("* surface:99\t" + CHILD + "\tline\n")
+        self.dispatch("resume", "--all")
+        self.assertEqual(self.row(self.repo)[2], "surface:99")
+        self.assertNotIn("new-surface", (self.home / "log").read_text())
+        board = self.call("bash", STACK / "cc-board.sh", "--all").stdout
+        self.assertIn("working", board)
+        self.assertIn("codex", board.lower())
+        for event, expected in (("PermissionRequest", "blocked"), ("Stop", "idle")):
+            data = json.loads(self.store.read_text())
+            data["sessions"][SESSION]["hookEventName"] = event
+            self.store.write_text(json.dumps(data))
+            self.assertIn(expected, self.call("bash", STACK / "cc-board.sh", "--all").stdout)
+
+    def test_invalid_store_does_not_override_codex_runner(self):
+        self.seed(False)
+        self.store.write_text("invalid json")
+        self.dispatch("resume", "--all")
+        self.assertEqual(self.args()[0], "--sandbox")
+
+    def test_unconfirmed_start_is_not_reported_as_delivered(self):
+        (self.home / "dialog").touch()
+        result = self.dispatch("surface", self.repo, BRIEF, CC_WT_PROVIDER="codex")
+        self.assertNotIn("initial prompt sent", result.stdout)
+        self.assertIn("blocked", self.call("bash", STACK / "cc-board.sh", "--all").stdout)
+
+
+
+if __name__ == "__main__":
+    unittest.main()
