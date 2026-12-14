@@ -135,7 +135,20 @@ status.tsv——拿它们当断言会假阳性,而假阳性的门卫最后都会
 **删除动词(实测定界,2026-08-16)**:
 - **关不掉最后一个 surface**:`cmux close-surface` 关 workspace 里仅剩的那个 surface 会报 `invalid_state: Cannot close the last surface`——所以"把 surface 关光,空 workspace 自己消失"这条路**不存在**;
 - workspace 必须显式删:`cmux workspace close --workspace <ref|uuid>`(旧名 `cmux close-workspace` 仍可用,但会打一行 alias 提示,`CMUX_QUIET=1` 可静音);
-- **UUID 目标跨 workspace 需要上下文**:`cmux close-surface --surface <UUID>` 只在目标位于调用者**当前 workspace** 时直接命中;目标在别的 workspace 里会报 `Error: Surface not found: <UUID>`,要补 `--workspace <ref>`。对 `cc-dispatch.sh close` 的影响:子任务 tab 是在派发方 workspace 里开的,常态命中;若有人把 tab 拖到别的 workspace,关闭会**响亮失败**(`✗ cmux close-surface failed for uuid …`),不会误关别的东西——留作已知残留,未加自动补 `--workspace` 的重试。
+- **UUID 目标跨 workspace 需要上下文**:`cmux close-surface --surface <UUID>` 只在目标位于调用者**当前 workspace** 时直接命中;目标在别的 workspace 里会报 `Error: Surface not found: <UUID>`,要补 `--workspace <ref>`。对 `cc-dispatch.sh close` 的影响:子任务 tab 是在派发方 workspace 里开的,常态命中;若有人把 tab 拖到别的 workspace ~~,关闭会**响亮失败**(`✗ cmux close-surface failed for uuid …`),不会误关别的东西——留作已知残留,未加自动补 `--workspace` 的重试~~ **已修(138ba63,`fix(scope): probe surface liveness across every workspace`——非本条所在分支)**:close 现在会用 live map 给出的 workspace 自动补 `--workspace` 重试,失败仍响亮、仍不会误关别的东西。`--force` 重试臂是 feat/close-force 后来在这之上加的,见下方 0.65 条。
+
+## cmux 0.65 起 close-surface 对活进程要确认(confirmation_required)——已修(2026-10-08,feat/close-force)
+
+**现象**:升级 cmux 0.65.0 (build 108;10-05 14:13 写入,10-06 18:23 进程重启后生效)后,`cc-dispatch.sh close`(以及走它的 `gwt-rm --close`)对任何还有进程在跑的 surface 一律失败。子任务 tab 里 claude 恒活着,所以 **campaign 收尾从 10-06 21:13 起每次都关不掉 tab**(cloudoverture triage-1006 一线;cc-stack 代码本身自 9-05 起未动——纯环境变化)。0.65 之前 cmux 对活进程不问一声直接关。
+
+**机理**(父会话 2026-10-08 实测):`cmux close-surface --surface <uuid>` 在 surface 有活进程时 rc 1,stderr `Error: confirmation_required: Surface has a running process; retry with force=true`;带 `--force` 则 rc 0。空闲 shell 的 tab 不带 `--force` 也能关。旧的 close 把 cmux stderr 丢进 `/dev/null`,现场只剩 `✗ cmux close-surface failed for uuid …`,真实原因只能靠复现+时间线倒推。
+
+**修复**(feat/close-force):close 第 ④ 步的两种形态(bare uuid → `--workspace <ws>` 重试)各自在 stderr 命中 `confirmation_required` 时,**同一形态**追加 `--force` 再试一次;全部失败时 ✗ 行原样转述 cmux 的 stderr,不再吞掉。三条硬约束:
+- `--force` 只在 stderr 命中 `confirmation_required` 时用。`not_found`、旧 CLI 把 `--force` 当未知 flag 等其他失败绝不触发重试臂;旧版 cmux 从不报 confirmation_required,结构上到不了 force(兼容性论证 + test.sh §18 old-CLI 假 cmux 的成功与失败两条路径都钉死——失败路径是 gate round 1 补的);
+- 每次 force 调用都带**同一个显式 `--surface <uuid>`**。不带 `--surface` 的 force 会落到默认值 `$CMUX_SURFACE_ID`——把调用者自己强杀,2026-08-16 自杀事故的 force 版;
+- 第 ③ 步策略检查(not-self / owner / gwt-done 解锁)一个字没动,force 永远绕不过它——父会话 2026-10-08 在真 0.65 上实测确认:非 owner、未 ready 的 tab,`--force` 照样被策略拦下,rc 1,tab 无恙。
+
+另:0.65 的 not_found 报错去掉了 `not_found:` 代码前缀(现在是 `Error: Surface not found: <uuid>`),§26 假 cmux 已同步;cc-stack 对该文本没有匹配依赖。`--workspace` 与 `--force` 的组合也已由父会话在真 0.65 上实测:跨 workspace 的活 tab,`--workspace` 报 confirmation_required 后加 `--force` 关闭成功。
 
 ## ~~cc-board 读循环对空 caller 字段的 TAB 塌缩(存量,未修)~~ 已修(2026-08-16,feat/wtz-board)
 
@@ -475,15 +488,22 @@ linked worktree 里它返回 **worktree 自己的根**,不是主 checkout 根;:3
 **修法/修于**:修于 2026-08-21(feature/audit-0821,dispatch-fixes 线):过滤键改用主 checkout
 根(`--git-common-dir` 一类),同仓 worktree 行全部可见。⚠ 以该线 gate 后形态为准。
 
-## mkdir 锁 10 处副本、无 stale 恢复(OPEN)
+## ~~mkdir 锁 10 处副本、无 stale 恢复~~ 已消失(2026-08-23,C 期换引擎)
 
 **现象**:并发写 TSV/状态文件的互斥靠 `mkdir` 自旋锁;锁目录残留(进程被杀)后,后续写入全部
 等满超时再 fail-open 写——竞态窗口被拉长,且无提示。
 **根因**:10 处副本各自实现:`cc-dispatch.sh:278/1398/1427`、`cc-hooks.sh:333`、`cc-board.sh:76/137`、
 `worktree.zsh:118/154/192/349`。均为「60 × 0.05s 自旋 + 超时 fail-open 写」,无 pid/年龄记录、
 无 stale 回收(`cc-hooks.sh:330` 注释直言 "if the lock never frees we still write")。
-**计划**:单一实现(pid + 年龄回收)全部改用;碰所有文件 → 所有并行线落地后独占一轮做
+**计划**(当时):单一实现(pid + 年龄回收)全部改用;碰所有文件 → 所有并行线落地后独占一轮做
 (backlog 队列 #1,audit-0821 的「第二波」)。
+
+**实际结局(2026-08-23,C 期)**:一处都没有「改用单一实现」——**锁整个不存在了**。后端换成
+一个 sqlite/WAL 库之后,多读者/单写者是引擎给的,一次写是一个事务,自旋锁没有对应物。
+10 处副本全部删除,`grep -c 'mkdir.*lock'` 在四个文件上都是 0,`test.sh` 有 4 条断言钉着
+(含「一个残留的 .lock 目录不会拖慢写入」这条行为断言)。
+**这条留在这里不是备忘,是形状**:一个「同一份逻辑抄了 10 遍、每遍都不完整」的问题,
+最好的结局往往不是「抄第 11 遍但抄对」,而是换掉让它必须存在的那个前提。
 
 ## cc-send 的 "never dropped" 承诺与调用方 Bash 工具超时互相矛盾(OPEN)
 
@@ -705,3 +725,64 @@ except BrokenPipeError:
 - **别去「修」`install.sh` 里 managed-block marker 那处 `~/.config/cc-stack` 硬编码**（与本文件
   P1 那条不是同一回事）：marker 是下次安装**据以找到这个块的键**，跟着 `--dir` 变就匹配不上
   用户文件里已有的块，升级会**追加出第二个块**而不是替换。那里已有注释说明，别顺手清理。
+
+## 行外的列会被基于整行的重写静默抹掉（2026-08-29，D 期 Task 1 落地时抓到）
+
+**现象**：`task-set-ref <dir> s:9` 之后，板上**每个** worktree 的 STATUS 都变成 `-`。
+没有报错，没有 rc，看不出发生过什么。`task-prune`、`task-set-launch`、`task-drop`、
+板的 prune-on-read —— 任何一条走重写的路径都一样。
+
+**根因**：C 期确立的分层是「20 个动词只跟整行字符串打交道，行↔列的转换收在存储层」，
+而存储层的重写实现是 `DELETE FROM tasks` + 按 `f1..f8` 重插。D 期第一次把状态放到**行外的
+列**上（`state` / `state_ts` / `tab_opened_ts` / `merged_at` / `merged_into`），于是那道原本
+干净的分层变成陷阱：重写只知道行，不知道列，列就跟着 DELETE 一起没了。
+
+**处置（已修）**：`_carry` / `_restore` —— 重写前按 dir 快照全部 carried 列，重写后按
+`dir_match` 贴回去。被重写**丢掉**的 dir 自然贴不回来，这正是想要的语义（剪掉任务行就连
+状态一起带走）。
+
+**给后来者**：
+- 再往 `tasks` 加任何**不出现在 TSV 行里**的列，必须同时加进 `CARRIED`，否则它会以完全
+  相同的方式静默消失。这是本仓库里少数「加一列 = 改两处」的地方，值得记住。
+- 抓到它的是 13 条形如「无关的那一行还在吗」的断言。它们看起来啰嗦，实际是这一类缺陷
+  **唯一**的探测器 —— 直接断言「我关心的那行还在」是抓不到的，因为它确实还在。
+- 同一次落地还抓到一条相邻的：**降级可以损失可见性，绝不能损失数据**。旧代码开 v2 库会
+  重建空 `status` 表并把版本戳回 1，若升级路径无条件折叠这张空表，就会清掉仍在列里的状态
+  （新→旧→新丢数据）。空 sidecar 必须直接 DROP，不折叠。§39 有回归断言 + 变异确认。
+
+## 底板 python 上套件不绿：夹具没落地却被当成落地了（2026-08-29）
+
+**症状。** `bash test.sh` 在开发 shell 里 1354/0 全绿；把 `/usr/bin/python3`（3.9.6，
+**hook 在剥离 PATH 下实际解析到的那个**）放到 PATH 最前面再跑，§36 有一条红：
+`36 only repo A's row reached the archive`。
+
+**归因先做。** 在 C 期尖端 `2f13300`（D 期之前）用同样的 3.9 跑：**4 条红**，包含这一条。
+所以它**不是 D / D2 引入的**；D 期加的显式 `_shutdown()` 反而顺带修好了其中两条
+（`32 tasks left untouched on failure`、`36 archive failure leaves tasks untouched`）。
+
+**机制（探针实测，不是推理）。** 在 §36 的两段「让写失败」的注入（`chmod 444` 库 +
+`chmod 500` 目录）之后，紧接着那次播种夹具的写失败了，stderr 上是有话说的：
+
+```
+cc-state: load tasks: write failed, store left as it was
+```
+
+产品这一侧是**对的** —— 写失败就整体不写、出声、rc 1，正是设计要的。问题在测试：
+`st_seed tasks` 没有检查自己的写有没有落地，于是 repo A 那行**根本没进库**，
+而后面的断言 `36 repo A's own row did move`（期望「板上找不到 repo A 的行」= 0）
+**因为它压根没被写进去而绿了**。归档自然是空的，于是下一条红。
+
+**为什么只在 3.9 上出现**：3.9 链的是 macOS 系统 sqlite 3.51，`close()` **不删**
+`-wal`/`-shm`（3.53 删，实测 `connect → write → close` 两个版本结果不同）。持久 WAL 让
+那两段权限注入在库上留下的痕迹跨到了后面的写。
+
+**两条教训。**
+
+1. **夹具没落地要能被发现。** 这是这场战役反复出现的同一种形状：断言绿了，但绿的原因不是
+   它要测的那件事。`st_seed` / `st_append` 不检查自己的 rc，是这条的根。
+2. **套件跑在哪个解释器上是覆盖面的一部分。** 1354 条断言从 A 期到 D2 一直只在开发 shell
+   的 python 上跑，而产品在 hook 路径上跑的是另一个。§39 现在有一组**按名点用**
+   `/usr/bin/python3` 的探针（迁移 / 读 / 写 / schema 版本），这个版本差以后不会再隐形。
+
+**未做**：让 `st_seed` / `st_append` 对写失败出声，以及查清那次写为什么失败（持久 WAL 与
+只读注入的交互）。是一条独立的线，不该塞进 D2 的收尾。

@@ -98,7 +98,12 @@ CCSEND_LINES=40        # read-screen window: wide enough that a wrapped draft's 
 # And never write a backslash escape into an entry: awk -v PROCESSES escapes, so "\(" arrives
 # as a bare "(" — an unbalanced group makes awk fail LOUDLY (rc 2, error + non-match), a safe
 # miss but not a silent one; a literal paren is [(].
-CCSEND_BUSY_PATTERNS_DEFAULT='^(·|✢|✳|✶|✻|✽) .*[(][0-9]+[smh]'
+# Antigravity CLI (`agy`) working indicator (live-probed 2026-11-23, antigravity-cli 1.5.14):
+# while agy is running a turn, its bottom status bar renders "esc to cancel" at column 0 followed
+# by padding spaces (or EOL on a narrow terminal), and messages sent while working are queued by
+# agy. Requiring `(  |$)` prevents prose lines like "esc to cancel the op" from false-matching;
+# Claude Code's working bar says "esc to interrupt", so there is zero overlap.
+CCSEND_BUSY_PATTERNS_DEFAULT='^(·|✢|✳|✶|✻|✽) .*[(][0-9]+[smh]:^esc to cancel(  |$)'
 
 # Queued-message patterns (hardening layer 6, 2026-08-23) — the OTHER thing a claude input box
 # renders instead of a draft. When the target has messages QUEUED, the box holds no text at all;
@@ -137,6 +142,15 @@ CCSEND_BUSY_PATTERNS_DEFAULT='^(·|✢|✳|✶|✻|✽) .*[(][0-9]+[smh]'
 # live composer renders, and is the earlier, narrower, harder signal.
 CCSEND_QUEUED_PATTERNS_DEFAULT='^Press up to edit queued messages'
 
+# Empty-box placeholder patterns (live-probed 2026-11-23, antigravity-cli 1.5.14): when `agy` is
+# idle in auto / plan / accept-edits mode, it renders a grey hint inside the empty `>` input box
+# ("Auto mode: edits & safe commands auto-approved (shift+tab to cycle)", etc.). Because
+# read-screen strips ANSI colors, _ccsend_eval would mistake that hint for a human draft and hold
+# messages forever. Typing even one character replaces the hint, so matching it classifies the box
+# as empty. CC_SEND_PLACEHOLDER_PATTERNS (newline-separated ERE list — newline instead of `:` so
+# hints containing literal colons like "Auto mode:" are never split) replaces the default.
+CCSEND_PLACEHOLDER_PATTERNS_DEFAULT='^(Auto|Plan|Accept-edits) mode: .*[(]shift[+]tab to cycle[)]$'
+
 _ccsend_eval() {       # stdin: screen text → "empty<TAB>line" | "busy<TAB>line" | "queued<TAB>line"
                        # | "unknown" (the state evaluator; the line text after the tab feeds the
                        # blocked-by preview of the hold notify — read-only reuse of the same
@@ -144,10 +158,12 @@ _ccsend_eval() {       # stdin: screen text → "empty<TAB>line" | "busy<TAB>lin
                        # deliberately carries NO tab so exact string compares against it keep
                        # working, _ccsend_calibrate)
   awk -v pl="${CC_SEND_INPUT_PATTERNS:-$CCSEND_PATTERNS_DEFAULT}" \
-      -v ql="${CC_SEND_QUEUED_PATTERNS:-$CCSEND_QUEUED_PATTERNS_DEFAULT}" '
+      -v ql="${CC_SEND_QUEUED_PATTERNS:-$CCSEND_QUEUED_PATTERNS_DEFAULT}" \
+      -v phl="${CC_SEND_PLACEHOLDER_PATTERNS:-$CCSEND_PLACEHOLDER_PATTERNS_DEFAULT}" '
     BEGIN {
       n = split(pl, P, ":")
       nq = split(ql, Q, ":")
+      nph = split(phl, PH, "\n")
       nbsp = sprintf("%c", 194) sprintf("%c", 160)   # U+00A0 no-break space, UTF-8 byte pair — the
                                                      # claude TUI renders the empty input line as
                                                      # prompt + NBSP cursor placeholder (probed), so
@@ -171,6 +187,12 @@ _ccsend_eval() {       # stdin: screen text → "empty<TAB>line" | "busy<TAB>lin
                                              # preview shows the draft, not a leading blank
                                              # (all-whitespace still reads empty below)
             st = (rest ~ /^[ \t\r]*$/) ? "empty" : "busy"
+            if (st == "busy")                # idle mode placeholder inside an empty agy box is
+              for (k = 1; k <= nph; k++) {   # NOT a human draft (live-probed 2026-11-23)
+                ph = PH[k]; sub(/^\^/, "", ph)
+                if (ph == "") continue
+                if (match(rest, "^" ph)) { st = "empty"; rest = ""; break }
+              }
             if (st == "busy")                # a non-empty box is only a DRAFT if it is not the
               for (k = 1; k <= nq; k++) {    # queued-message hint (see the block comment above)
                 q = Q[k]; sub(/^\^/, "", q)
@@ -338,7 +360,8 @@ _ccsend_calibrate() {  # $1 = ref, $2 = dir — self-calibration (hardening laye
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
-# opened-tabs ledger (2026-08-16) — ~/.config/cc-stack/opened-tabs.tsv, CC_TABS_FILE overrides.
+# opened-tabs ledger (2026-08-16) — a store in the state library (CC_STATE_DB); it was
+# ~/.config/cc-stack/opened-tabs.tsv, which the library imported on first open.
 # EVERY tab this stack opens is recorded here, keyed by the only stable identity a cmux tab has:
 # its surface UUID (short refs like surface:283 DRIFT as panes open and close — they are addresses,
 # never identities).
@@ -347,7 +370,7 @@ _ccsend_calibrate() {  # $1 = ref, $2 = dir — self-calibration (hardening laye
 # (whitespace IFS), so an empty middle field would shift every later field for the reader
 # (docs/known-issues.md, "cc-board 读循环对空 caller 字段的 TAB 塌缩").
 #
-# WHY a SECOND ledger next to the board (worktree-tasks.tsv): the board only knows WORKTREE
+# WHY a SECOND ledger next to the board (the `tasks` store): the board only knows WORKTREE
 # sub-tasks. A leader that opens a helper tab — a runner in the primary checkout, a scratch-dir
 # tab — has no board row for it and therefore no recorded owner, so it could not even name, let
 # alone close, a tab it opened itself. The two ledgers answer different questions and are NEVER
@@ -659,7 +682,7 @@ _cc_agent_pid(){ # → pid of the nearest AGENT ancestor on stdout; rc 1 = a hum
     [ "$_pp" -le 1 ] && return 1                      # reached init: a login shell, no agent
     _cm="$(ps -o comm= -p "$_pp" 2>/dev/null)"        # full executable path on darwin
     case "${_cm##*/}" in
-      claude|claude-*|claude.*|codex|codex-*|codex.*) printf '%s' "$_pp"; return 0 ;;
+      claude|claude-*|claude.*|codex|codex-*|codex.*|antigravity|antigravity-*|agy) printf '%s' "$_pp"; return 0 ;;
     esac
     _p="$_pp"; _d=$((_d+1))
   done
@@ -685,6 +708,17 @@ _cc_agent_env(){ # $1 = env var name → its value in the nearest agent ancestor
 }
 _cc_ident_field(){ # $1 = `cmux identify` json, $2 = a field of its .caller → the value, or ""
   printf '%s' "${1:-}" | python3 -c 'import json,sys; print((json.load(sys.stdin).get("caller") or {}).get(sys.argv[1],""))' "${2:-}" 2>/dev/null
+}
+
+# Map cc-stack's permission-mode vocabulary (plan|auto|acceptEdits|bypassPermissions|manual|dontAsk)
+# to Antigravity CLI (`agy`) flags. Shared by `surface` and `resume` so launch and replay never drift.
+_cc_agy_pm_flags(){
+  case "${1:-auto}" in
+    plan)              echo "--mode plan" ;;
+    acceptEdits)       echo "--mode accept-edits" ;;
+    bypassPermissions) echo "--mode auto --dangerously-skip-permissions" ;;
+    *)                 echo "--mode auto" ;;
+  esac
 }
 
 case "${1:-}" in
@@ -755,7 +789,7 @@ exec "$HOME/.config/cc-stack/cc-dispatch.sh" surface "$wtpath" "$prompt"
 # Called automatically by cc-hooks.sh worktree, and reused by wt-claude above (gwt-claude).
 # Usage: cc-dispatch.sh surface <path> [prompt]
 # Related env: CC_WT_PERMISSION_MODE (default auto; set plan for a plan-first sub-task),
-#   CC_WT_PRETRUST (default 1), CC_WT_COPY (files to copy into the worktree),
+#   CC_WT_PRETRUST (default 1), CC_WT_COPY (files/dirs to copy into the worktree),
 #   CC_WT_MODEL (optional --model pin, recorded for gwt-resume), CC_WT_SESSION_ID (pre-minted
 #   claude session id — the resume path replays the RECORDED uuid instead of minting),
 #   CC_WT_LAUNCH_CMD (resume mode: open the tab but launch THIS command verbatim; skips prompt
@@ -805,11 +839,11 @@ fi
 # copies the caller's .env into a foreign checkout.
 root="$(_cc_gitroot "$abspath")" || root=""
 if [ -n "$root" ] && [ "$root" != "$abspath" ]; then
-  for f in ${CC_WT_COPY:-.env .env.local .claude/settings.local.json}; do
-    [ -f "$root/$f" ] || continue
+  for f in ${CC_WT_COPY:-.env .env.local .claude/settings.local.json AGENTS.md .agents}; do
+    [ -f "$root/$f" ] || [ -d "$root/$f" ] || continue
     [ -e "$abspath/$f" ] && continue                 # don't overwrite if it already exists
     mkdir -p "$abspath/$(dirname "$f")" 2>/dev/null
-    cp -p "$root/$f" "$abspath/$f" 2>/dev/null
+    cp -pRH "$root/$f" "$abspath/$f" 2>/dev/null     # -R/-H: same semantics as _gwt_bootstrap_wt
   done
   # Seed the shared test corpus (CC_WT_SHARE; default + docs live in cc-worktree-shared.sh;
   # exported-empty disables). Idempotent — never overwrites files already in the worktree.
@@ -830,8 +864,19 @@ if [ -n "${CC_CALLER_CWD:-}" ] && command -v git >/dev/null 2>&1; then
     CC_CAPTURE_CRUMB=1 "$CC_SELF/cc-merge.sh" capture-dispatch "$_root" "$_br" "$CC_CALLER_CWD" "${CC_WT_BASE:-}"
 fi
 
-# Pre-authorize trust for this worktree, skipping claude's "Do you trust this folder?" prompt (more robust than screen-scraping; CC_WT_PRETRUST=0 disables)
-[ "${CC_WT_PRETRUST:-1}" != "0" ] && "$HOME/.config/cc-stack/cc-trust.sh" "$abspath" >/dev/null 2>&1
+# Resolve provider/runner early so agent-specific prep (pre-trust, working agreement, launch, TUI
+# probe) all share one verdict. `gwt-provider` writes $CC_LAUNCH_FILE (default anthropic; `agy` =
+# Antigravity CLI; any other name = `cld <name>`). CC_WT_PROVIDER overrides per dispatch.
+_provider=""; _is_agy=""
+if [ -n "$rsmode" ]; then
+  case "$CC_WT_LAUNCH_CMD" in agy|"agy "*) _is_agy=1 ;; esac
+else
+  _provider="${CC_WT_PROVIDER:-$(cat "${CC_LAUNCH_FILE:-$HOME/.config/cc-stack/launch}" 2>/dev/null)}"
+  [ "$_provider" = "agy" ] && _is_agy=1
+fi
+
+# Pre-authorize trust for this worktree, skipping claude's "Do you trust this folder?" prompt (more robust than screen-scraping; CC_WT_PRETRUST=0 disables; skipped for agy which does not read ~/.claude.json)
+[ -z "$_is_agy" ] && [ "${CC_WT_PRETRUST:-1}" != "0" ] && "$HOME/.config/cc-stack/cc-trust.sh" "$abspath" >/dev/null 2>&1
 
 # Caller (main task) surface / workspace — backchannel + target workspace.
 # csuuid: the caller's STABLE surface uuid. This process runs INSIDE the dispatching parent
@@ -846,21 +891,17 @@ csuuid="${CC_CALLER_SURFACE_UUID:-${CMUX_SURFACE_ID:-}}"
 [ -n "$csuuid" ] || csuuid="$(_cc_agent_env CMUX_SURFACE_ID)"
 case "$csuuid" in *[!0-9A-Fa-f-]*) csuuid="" ;; esac
 [ -n "$csuuid" ] || echo "⚠ no \$CMUX_SURFACE_ID and none recoverable from the calling agent: this dispatch records NO parent, so cc-dispatch.sh close will refuse this tab until gwt-done marks it ready" >&2
-ident="$(cmux identify 2>/dev/null)"
+# Recover both from the same caller. Pin the query even in a background tab.
+_cws="${CMUX_WORKSPACE_ID:-}"
+[ -n "$_cws" ] || _cws="$(_cc_agent_env CMUX_WORKSPACE_ID)"
+if [ -n "$csuuid" ]; then
+  ident="$(CMUX_SURFACE_ID="$csuuid" CMUX_WORKSPACE_ID="$_cws" cmux identify --surface "$csuuid" 2>/dev/null)"
+else
+  ident="$(cmux identify 2>/dev/null)"
+fi
 caller_surface="$(_cc_ident_field "$ident" surface_ref)"
 caller_ws="$(_cc_ident_field "$ident" workspace_ref)"
-# `cmux identify` resolves .caller out of ITS OWN environment (probed 2026-08-28: $CMUX_WORKSPACE_ID
-# is the var that decides it — with only SURFACE/PANE/TAB it answers "caller": null). A filtered
-# environment therefore costs the target workspace AND the backchannel address; hand the recovered
-# value back to cmux and ask again instead of opening the tab into whatever happens to be focused.
-if [ -z "$caller_surface" ] && [ -z "$caller_ws" ]; then
-  _cws="$(_cc_agent_env CMUX_WORKSPACE_ID)"
-  if [ -n "$_cws" ]; then
-    ident="$(CMUX_WORKSPACE_ID="$_cws" cmux identify 2>/dev/null)"
-    caller_surface="$(_cc_ident_field "$ident" surface_ref)"
-    caller_ws="$(_cc_ident_field "$ident" workspace_ref)"
-  fi
-fi
+caller_pane="$(_cc_ident_field "$ident" pane_ref)"
 
 # Open the new surface (tab): in the caller's workspace, background, no focus steal. Short retry to ride out hiccups.
 # --id-format both makes new-surface print the STABLE surface uuid next to the short ref
@@ -870,7 +911,9 @@ fi
 #   flag simply print the ref; the list-pane-surfaces join below fills the uuid in.
 ref=""; nsout=""
 for _ in 1 2 3 4 5; do
-  if [ -n "$caller_ws" ]; then
+  if [ -n "$caller_ws" ] && [ -n "$caller_pane" ]; then
+    nsout="$(cmux new-surface --type terminal --working-directory "$abspath" --focus false --workspace "$caller_ws" --pane "$caller_pane" --id-format both 2>/dev/null)"
+  elif [ -n "$caller_ws" ]; then
     nsout="$(cmux new-surface --type terminal --working-directory "$abspath" --focus false --workspace "$caller_ws" --id-format both 2>/dev/null)"
   else
     nsout="$(cmux new-surface --type terminal --working-directory "$abspath" --focus false --id-format both 2>/dev/null)"
@@ -880,6 +923,16 @@ for _ in 1 2 3 4 5; do
   sleep 0.4
 done
 [ -n "$ref" ] || { _fail "cmux new-surface failed to open a tab"; exit 1; }
+
+# Keep the child beside the parent that dispatched it. cmux otherwise chooses the insertion index
+# from mutable UI state, so background/nested dispatches can appear at the end or beside whichever
+# tab the human most recently focused. Placement is fail-soft after creation: an ordering hiccup
+# must not turn an already-open tab into an abandoned worktree with no agent, but it is breadcrumbed.
+if [ -n "$caller_surface" ] && [ -n "$caller_ws" ]; then
+  if ! cmux reorder-surface --surface "$ref" --after "$caller_surface" --workspace "$caller_ws" --focus false >/dev/null 2>&1; then
+    _fail "opened $ref, but could not place it immediately after caller $caller_surface"
+  fi
+fi
 
 # The child tab's own STABLE surface uuid (board field suuid; see cc-board.sh). Parsed off the
 # new-surface line by FIELD position (never a sed pattern mixing literal parens with wildcards —
@@ -906,8 +959,14 @@ if [ -z "$rsmode" ]; then
   _mtb="$(git -C "$abspath" symbolic-ref --short HEAD 2>/dev/null)"
   [ -n "$_mtb" ] && [ -n "${root:-}" ] && _mt="$(git -C "$root" config --get "branch.$_mtb.ccMergeInto" 2>/dev/null)"
   "$CC_SELF/cc-state" task-add "$abspath" "" "$ref" "$prompt" "${_mt:-}"
-  "$CC_SELF/cc-state" task-mark-opened "$abspath"
 fi
+# WINDOW B (spec §3.1): the stamp belongs to "a tab was opened for this dir", which is
+# true on BOTH paths — resume reopens a tab too. It used to live inside the branch above,
+# so a resumed tab left no stamp and the very next dispatch for that dir sailed through
+# the 120s dedup gate and opened a SECOND one. task-add stays branch-local (resume's row
+# already exists); the stamp does not. Still AFTER the tab really opened, never before:
+# a dispatch that failed by here must leave nothing that eats the retry.
+"$CC_SELF/cc-state" task-mark-opened "$abspath"
 
 # Wait for the shell to be ready (only counts once the marker command's OUTPUT appears, avoiding the shell-init race)
 # RDY stays a RAW send by decision (2026-08-15): the target is the fresh SHELL, not a claude TUI —
@@ -944,25 +1003,35 @@ else
 fi
 full="$prompt"
 if [ -n "$prompt" ]; then
-  full="$full
+  if [ -n "$_is_agy" ]; then
+    full="$full
+——[Working agreement] $way1 (2) Follow this project's own AGENTS.md / GEMINI.md / CLAUDE.md and project harness config throughout; don't drift toward your own defaults. (3) After making changes, commit / rebase / merge / push / removing the worktree or branch ALL require human authorization — stop at 'keep the branch'. (4) When you finish implementing and have reported back, run \`~/.config/cc-stack/gwt-done\` (the absolute path — \`gwt-done\` alone is a zsh function that does NOT exist in your non-interactive shell; if the terminal sandbox blocks writing .git/config, re-run it with BypassSandbox: true) to mark this branch ready; your merge target is already recorded, so you never choose where to merge, and you never merge without my authorization."
+    [ -n "$caller_surface" ] && full="$full (5) To report back / ask the main task: run \`~/.config/cc-stack/cc-dispatch.sh send $caller_surface \"message\"\` with BypassSandbox: true (cmux's Unix socket sits outside the terminal sandbox; cc-send waits out any half-typed line instead of colliding — never use raw cmux send + Enter)."
+    full="$full (6) Keep every edit inside THIS worktree (the cwd you started in — for this repo's own sub-tasks that path sits under ~/.config/cc-stack/.claude/worktrees/, so scope by your starting cwd, NEVER by the ~/.config/cc-stack prefix): everything outside it is read-only for a sub-task — the parent's main checkout, the live install dir, sibling worktrees — read freely, never write, even when a brief quotes an absolute path into them (the install dir is the LIVE dispatcher/hooks behind every session on this machine)."
+  else
+    full="$full
 ——[Working agreement] $way1 (2) Follow this project's own CLAUDE.md and .claude config (harness) throughout; don't drift toward your own defaults. (3) After making changes, commit / rebase / merge / push / removing the worktree or branch ALL require human authorization — even if the finishing-a-development-branch skill prompts you, just stop at 'keep the branch'. (4) When you finish implementing and have reported back, run \`~/.config/cc-stack/gwt-done\` (the absolute path — \`gwt-done\` alone is a zsh function that does NOT exist in your non-interactive shell) to mark this branch ready; your merge target is already recorded, so you never choose where to merge, and you never merge without my authorization."
-  [ -n "$caller_surface" ] && full="$full (5) To report back / ask the main task: ~/.config/cc-stack/cc-dispatch.sh send $caller_surface \"message\" — cc-send waits out any half-typed line instead of colliding; never use raw cmux send + Enter."
-  full="$full (6) Keep every edit inside THIS worktree (the cwd you started in — for this repo's own sub-tasks that path sits under ~/.config/cc-stack/.claude/worktrees/, so scope by your starting cwd, NEVER by the ~/.config/cc-stack prefix): everything outside it is read-only for a sub-task — the parent's main checkout, the live install dir, sibling worktrees — read freely, never write, even when a brief quotes an absolute path into them (the install dir is the LIVE dispatcher/hooks behind every session on this machine)."
+    [ -n "$caller_surface" ] && full="$full (5) To report back / ask the main task: ~/.config/cc-stack/cc-dispatch.sh send $caller_surface \"message\" — cc-send waits out any half-typed line instead of colliding; never use raw cmux send + Enter."
+    full="$full (6) Keep every edit inside THIS worktree (the cwd you started in — for this repo's own sub-tasks that path sits under ~/.config/cc-stack/.claude/worktrees/, so scope by your starting cwd, NEVER by the ~/.config/cc-stack prefix): everything outside it is read-only for a sub-task — the parent's main checkout, the live install dir, sibling worktrees — read freely, never write, even when a brief quotes an absolute path into them (the install dir is the LIVE dispatcher/hooks behind every session on this machine)."
+  fi
 fi
 
-# Start the sub-task claude. Key point: don't type the prompt straight into the terminal (a very long line gets shredded,
+# Start the sub-task agent. Key point: don't type the prompt straight into the terminal (a very long line gets shredded,
 # and newlines are treated as Enter). Instead write it to a temp file and type a short command "$(cat file)" — the shell reads
-# the file and passes the whole content (newlines and all) to claude as a single argument.
+# the file and passes the whole content (newlines and all) to the agent as a single argument.
 # --permission-mode $pm: resolved above (default auto, CC_WT_PERMISSION_MODE=plan for the plan-first gate).
-# --session-id <uuid> (roadmap 2, gwt-resume): mint a caller-chosen UUID so the board can later resume
+# --session-id <uuid> (roadmap 2, gwt-resume): Claude only — mint a caller-chosen UUID so the board can later resume
 # THIS exact session (verified: the session file lands under the minted id). CC_WT_SESSION_ID lets a
-# caller pass a pre-minted one. No uuidgen → no flag and the row records no uuid (gwt-resume then
-# degrades that row to an idle tab, visibly). Lowercased to match cmux session-store keys as written.
-sid="$(printf '%s' "${CC_WT_SESSION_ID:-$(uuidgen 2>/dev/null)}" | tr '[:upper:]' '[:lower:]')"
-case "$sid" in
-  *[!0-9a-f-]*) sid="" ;;    # defensive: anything but a plain uuid → drop, never a broken launch
-esac
-sess=""; [ -n "$sid" ] && sess=" --session-id $sid"
+# caller pass a pre-minted one. Antigravity (`agy`) mints its own conversationId (recorded by cmux into
+# ~/.cmuxterm/antigravity-hook-sessions.json), so no --session-id is minted or passed for agy.
+sid=""; sess=""
+if [ -z "$_is_agy" ]; then
+  sid="$(printf '%s' "${CC_WT_SESSION_ID:-$(uuidgen 2>/dev/null)}" | tr '[:upper:]' '[:lower:]')"
+  case "$sid" in
+    *[!0-9a-f-]*) sid="" ;;    # defensive: anything but a plain uuid → drop, never a broken launch
+  esac
+  [ -n "$sid" ] && sess=" --session-id $sid"
+fi
 
 # Optional model pin (roadmap 2): CC_WT_MODEL → --model on the launch AND a model= entry in the
 # row's launch-args, so gwt-resume replays it. Charset-whitelisted for the same reason $pm is:
@@ -980,22 +1049,25 @@ if [ -n "$rsmode" ]; then
   pf=""
   ( export CC_SEND_QUIET=1 CC_SEND_NOVERIFY=1; _ccsend "$ref" "$CC_WT_LAUNCH_CMD" ) >/dev/null 2>&1 || true
 else
-# Provider for NEW sub-tasks: `gwt-provider` writes a provider name to $CC_LAUNCH_FILE (default anthropic).
-# anthropic/default → cmux claude-teams on the official/current-env provider; any other name → `cld <name>`,
-# which sources ~/.config/claude/llm-provider/<name>.sh in the new tab (provider env is process-local, so
-# existing sub-tasks keep their launch-time provider). Unknown/empty → safe default, never breaks the launch.
-_provider="$(cat "${CC_LAUNCH_FILE:-$HOME/.config/cc-stack/launch}" 2>/dev/null)"
+# Provider for NEW sub-tasks: resolved above from CC_WT_PROVIDER / $CC_LAUNCH_FILE (default anthropic).
+# anthropic/default → cmux claude-teams on the official/current-env provider; agy → Antigravity CLI;
+# any other name → `cld <name>`, which sources ~/.config/claude/llm-provider/<name>.sh in the new tab.
 prov_rec="anthropic"
-case "$_provider" in
-  ""|anthropic|default) launch="ccteam" ;;
-  # F4 fix (+round 2): the SAME whitelist _ccres_parse applies at resume time — allowed chars
-  # A-Za-z0-9._-, no leading dot (a `cld .kimi` launch would record, then be dropped back to
-  # ccteam on resume), no traversal. Divergence here = a launch the recorded args can't replay.
-  *[!A-Za-z0-9._-]*|.*|*/*|*..*) launch="ccteam" ;;   # invalid/leading-dot/traversal → safe default
-  *)                    launch="cld $_provider"; prov_rec="$_provider" ;;
-esac
+if [ -n "$_is_agy" ]; then
+  prov_rec="agy"
+  launch="agy $(_cc_agy_pm_flags "$pm")"
+else
+  case "$_provider" in
+    ""|anthropic|default) launch="ccteam" ;;
+    # F4 fix (+round 2): the SAME whitelist _ccres_parse applies at resume time — allowed chars
+    # A-Za-z0-9._-, no leading dot (a `cld .kimi` launch would record, then be dropped back to
+    # ccteam on resume), no traversal. Divergence here = a launch the recorded args can't replay.
+    *[!A-Za-z0-9._-]*|.*|*/*|*..*) launch="ccteam" ;;   # invalid/leading-dot/traversal → safe default
+    *)                    launch="cld $_provider"; prov_rec="$_provider" ;;
+  esac
+fi
 # launch-args for the board's 8th TSV field — exactly what gwt-resume replays later, plus the two
-# STABLE surface identities the tab-close gate keys on. uuid omitted when minting failed;
+# STABLE surface identities the tab-close gate keys on. uuid omitted when minting failed (or agy);
 # csuuid = the DISPATCHING PARENT's surface (this process runs inside it), suuid = the child tab's
 # own surface; model stays composed LAST (a model id may itself contain colons).
 largs=""; [ -n "$sid" ] && largs="uuid=$sid"
@@ -1014,19 +1086,29 @@ pf=""
 if [ -n "$full" ]; then
   pf="${TMPDIR:-/tmp}/cc-wt-prompt.$$.txt"
   printf '%s' "$full" > "$pf"
+  if [ -n "$_is_agy" ]; then
+    _lcmd="$launch$mflag -i \"\$(cat '$pf')\""
+  else
+    _lcmd="$launch$sess --permission-mode $pm$mflag \"\$(cat '$pf')\""
+  fi
   # Routed through cc-send (the single injection exit point). The tab is still a SHELL here — no
-  # claude input box yet — so CC_SEND_QUIET suppresses the fail-open breadcrumb that an
+  # agent input box yet — so CC_SEND_QUIET suppresses the fail-open breadcrumb that an
   # unrecognized shell prompt would otherwise write on every dispatch, and CC_SEND_NOVERIFY=1
   # (H3) skips the post-send verify: on a ❯-prompt shell the launch echo would read as a busy
   # composer and false-alarm. Nothing is lost — there is no composer to verify on a shell.
-  ( export CC_SEND_QUIET=1 CC_SEND_NOVERIFY=1; _ccsend "$ref" "$launch$sess --permission-mode $pm$mflag \"\$(cat '$pf')\"" ) >/dev/null 2>&1 || true
+  ( export CC_SEND_QUIET=1 CC_SEND_NOVERIFY=1; _ccsend "$ref" "$_lcmd" ) >/dev/null 2>&1 || true
 else
-  ( export CC_SEND_QUIET=1 CC_SEND_NOVERIFY=1; _ccsend "$ref" "$launch$sess --permission-mode $pm$mflag" ) >/dev/null 2>&1 || true
+  if [ -n "$_is_agy" ]; then
+    _lcmd="$launch$mflag"
+  else
+    _lcmd="$launch$sess --permission-mode $pm$mflag"
+  fi
+  ( export CC_SEND_QUIET=1 CC_SEND_NOVERIFY=1; _ccsend "$ref" "$_lcmd" ) >/dev/null 2>&1 || true
 fi
 fi
 
 # Fallback: in case pre-trust didn't take effect (concurrency / schema change), still screen-scrape to confirm "trust this folder".
-# Early exit when the claude TUI is already up (its footer hint is visible) — pre-trust worked, no dialog is coming.
+# Early exit when the agent TUI is already up (its footer hint is visible) — pre-trust worked, no dialog is coming.
 # Without that second exit the loop idles its full 24×0.25s on EVERY dispatch (hook path is synchronous = main-session latency).
 # tui=1 records that the TUI was SEEN up (feeds the cc-send calibration below). After answering
 # the trust dialog we no longer break blind: sleep and let the loop confirm the TUI, so the
@@ -1049,14 +1131,29 @@ for _ in $(seq 1 24); do
   # — pre-auth silently failing again — so anything asking "do you trust" gets answered, and
   # the TUI-first arm keeps a transcript QUOTE of the question from being answered instead.
   scr="$(cmux read-screen --surface "$ref" --lines 30 2>/dev/null | tr 'A-Z' 'a-z')"
-  case "$scr" in
-    *"esc to interrupt"*|*"? for shortcuts"*|*"ctrl+c to exit"*|*"-- insert --"*)
-      tui=1; break ;;                                       # claude TUI is up → no trust dialog coming
-    *"do you trust"*|*"do you trust the files in this folder"*|*"do you trust this folder"*|*"do you trust the files in the parent directory"*)
-      cmux send-key --surface "$ref" Enter >/dev/null 2>&1   # keystroke-answering a dialog, NOT text
-                                                             # injection — deliberately stays a raw send-key
-      sleep 1 ;;                                            # dialog leaves; the loop then sees the TUI
-  esac
+  if [ -n "$_is_agy" ]; then
+    # Antigravity CLI TUI markers + project trust dialog (live-probed 2026-11-23, antigravity-cli 1.5.14):
+    # IMPORTANT: the trust dialog ALREADY renders "<mode> · <model>" on its bottom-right line, so
+    # NEVER match "auto · " / "plan · " here — only markers that appear exclusively in the live TUI
+    # ("? for shortcuts" when idle, "esc to cancel" / "ctrl+o to expand" when working). Checking TUI
+    # markers BEFORE the trust prompt preserves the same transcript-quote safety as Claude's arm.
+    case "$scr" in
+      *"? for shortcuts"*|*"esc to cancel"*|*"ctrl+o to expand"*)
+        tui=1; break ;;
+      *"do you trust the contents of this project"*|*"yes, i trust this folder"*)
+        cmux send-key --surface "$ref" Enter >/dev/null 2>&1
+        sleep 1 ;;
+    esac
+  else
+    case "$scr" in
+      *"esc to interrupt"*|*"? for shortcuts"*|*"ctrl+c to exit"*|*"-- insert --"*)
+        tui=1; break ;;                                       # claude TUI is up → no trust dialog coming
+      *"do you trust"*|*"do you trust the files in this folder"*|*"do you trust this folder"*|*"do you trust the files in the parent directory"*)
+        cmux send-key --surface "$ref" Enter >/dev/null 2>&1   # keystroke-answering a dialog, NOT text
+                                                               # injection — deliberately stays a raw send-key
+        sleep 1 ;;                                            # dialog leaves; the loop then sees the TUI
+    esac
+  fi
   sleep 0.25
 done
 
@@ -1066,18 +1163,19 @@ done
 # same day instead of silently degrading every future send to fail-open.
 [ -n "$tui" ] && _ccsend_calibrate "$ref" "$abspath" || true
 
-# claude is up and the prompt is already read into argv by the shell — the temp file can go
+# agent is up and the prompt is already read into argv by the shell — the temp file can go
 # F3 fix: only delete the prompt file when we're sure the TUI is up (tui=1). If the RDY probe timed
 # out and we "sent anyway", the shell might not have executed $(cat '$pf') yet — deleting it now means
-# claude starts with an empty prompt and no indication of failure. A few KB in TMPDIR is harmless.
+# the agent starts with an empty prompt and no indication of failure. A few KB in TMPDIR is harmless.
 [ -n "$pf" ] && [ -n "$tui" ] && rm -f "$pf" 2>/dev/null
 # F3 (round 2): when the TUI was never confirmed the file is KEPT — say so, with the path, so a
 # tab that idles with an empty prompt is diagnosable instead of mysterious.
 if [ -n "$pf" ] && [ -z "$tui" ]; then
+  _tui_name="claude"; [ -n "$_is_agy" ] && _tui_name="agy"
   # round 4: also crumb it to cc-failures.log — the hook path discards stdout/stderr, so a
   # stderr-only line never reaches the board; _ccsend_crumb is the channel that does.
-  _ccsend_crumb "$ref" "claude TUI never confirmed — prompt kept in $pf; if the tab idles with an empty prompt, submit it by hand"
-  echo "⚠ claude TUI never confirmed — prompt kept in $pf" >&2
+  _ccsend_crumb "$ref" "$_tui_name TUI never confirmed — prompt kept in $pf; if the tab idles with an empty prompt, submit it by hand"
+  echo "⚠ $_tui_name TUI never confirmed — prompt kept in $pf" >&2
 fi
 
 # ── Register into the task list (so gwt-status can show "which worktree is doing what") ──
@@ -1097,14 +1195,14 @@ fi
 # deduped against the board: different questions, different lifetimes (see the helper block at
 # the top of this file).
 # In resume mode nothing was minted — the session being resumed is the one inside the replayed
-# launch command, so read it back off `--resume <uuid>` rather than record the unused fresh id.
+# launch command, so read it back off `--resume <uuid>` / `--conversation <uuid>` rather than record the unused fresh id.
 tabsid="$sid"
 [ -n "$rsmode" ] && tabsid="$(printf '%s' "$CC_WT_LAUNCH_CMD" \
-  | awk '{for(i=1;i<NF;i++) if ($i=="--resume") {print $(i+1); exit}}')"
+  | awk '{for(i=1;i<NF;i++) if ($i=="--resume" || $i=="--conversation") {print $(i+1); exit}}')"
 "$CC_SELF/cc-state" tab-add "$suuid" "$csuuid" "$abspath" "$tabsid"
 
-echo "✔ new tab : $ref  ${suuid:+uuid=$suuid  }cwd=$abspath  $(if [ -n "$rsmode" ]; then echo '(resume launch sent)'; elif [ -n "$prompt" ]; then echo '(initial prompt sent)'; else echo '(idle ccteam)'; fi)"
-[ -n "$caller_surface" ] && echo "✔ backchannel: the new claude can report back via cc-dispatch.sh send $caller_surface \"<message>\""
+echo "✔ new tab : $ref  ${suuid:+uuid=$suuid  }cwd=$abspath  $(if [ -n "$rsmode" ]; then echo '(resume launch sent)'; elif [ -n "$prompt" ]; then echo '(initial prompt sent)'; elif [ -n "$_is_agy" ]; then echo '(idle agy)'; else echo '(idle ccteam)'; fi)"
+[ -n "$caller_surface" ] && echo "✔ backchannel: the new $([ -n "$_is_agy" ] && echo agy || echo claude) can report back via cc-dispatch.sh send $caller_surface \"<message>\""
 exit 0
 ;;
 
@@ -1157,9 +1255,9 @@ fi
 #   the surface UUIDs recorded at open time (short refs DRIFT — that is how the 2026-08-16
 #   incident closed the parent session itself).
 #     ① resolve dir → live surface, in ledger order:
-#          1. the board row's suuid (worktree-tasks.tsv — the sub-task record, the only source
+#          1. the board row's suuid (the `tasks` store — the sub-task record, the only source
 #             that covers ccteam sub-tasks: the cmux agent session store never sees them),
-#          2. the opened-tabs ledger by dir (opened-tabs.tsv — every tab this stack opened).
+#          2. the opened-tabs ledger by dir (the `tabs` store — every tab this stack opened).
 #             This one survives `gwt-rm`, which DROPS the board row: a leader that removed a
 #             worktree first and only then went to close its tab used to be told "no live tab
 #             resolves to this directory" and had to close it by hand (live incident). The
@@ -1176,10 +1274,11 @@ fi
 #        claude binary in the PPID chain), never by an env var a caller could strip; a human
 #        shell is the UI path in shell form, so there the ownership check reports instead of
 #        refusing.
-#     ④ close by the STABLE uuid
+#     ④ close by the STABLE uuid (bare form first, --workspace retry; either form retries once
+#        more with --force — the same explicit uuid — when cmux 0.65 answers confirmation_required)
 #   No live tab for that dir = nothing to do (rc 0): gwt-rm --close must stay idempotent.
 # Usage: cc-dispatch.sh close <worktree-dir>
-# Related env: CC_TASKS_FILE (board), CC_TABS_FILE (opened-tabs ledger), CC_CMUX_SESSIONS
+# Related env: CC_STATE_DB (board + opened-tabs ledger), CC_CMUX_SESSIONS
 #   (session store), CC_CALLER_SURFACE_UUID (override for $CMUX_SURFACE_ID)
 close)
 shift
@@ -1194,7 +1293,7 @@ _cc_automated(){ # rc 0 = an AGENT is driving this call, rc 1 = a human shell is
   # The walk itself is _cc_agent_pid (defined once, above the subcommand case — the dispatch path
   # needs the same answer to recover the caller's identity). $CLAUDECODE stays a FAST-PATH HINT
   # only: set => certainly an agent; unset decides nothing and we walk.
-  case "${CLAUDECODE:-}" in "") ;; *) return 0 ;; esac
+  case "${CLAUDECODE:-}${ANTIGRAVITY_AGENT:-}" in "") ;; *) return 0 ;; esac
   _cc_agent_pid >/dev/null
 }
 _cc_repo_of(){ # $1 = a worktree dir (which may already be GONE) → its MAIN repo root
@@ -1227,6 +1326,13 @@ _ccpick(){ # $1 = launch-args field, $2 = key → value ("" when absent); model 
 # still can, otherwise keep the string as given and compare both forms against the board.
 ccan="$(ccb_canon "$cdir")"; [ -n "$ccan" ] || ccan="$cdir"
 cstore="${CC_CMUX_SESSIONS:-$HOME/.cmuxterm/claude-hook-sessions.json}"
+# Antigravity session store (same nested `sessions` JSON schema). When CC_CMUX_SESSIONS is set
+# (tests), never reach into the host's live ~/.cmuxterm/ unless CC_CMUX_AGY_SESSIONS is also set.
+if [ -n "${CC_CMUX_SESSIONS:-}" ]; then
+  castore="${CC_CMUX_AGY_SESSIONS:-}"
+else
+  castore="${CC_CMUX_AGY_SESSIONS:-$HOME/.cmuxterm/antigravity-hook-sessions.json}"
+fi
 self_uuid="$(_ccuc "${CC_CALLER_SURFACE_UUID:-${CMUX_SURFACE_ID:-}}")"
 
 # ── ① board row (newest for this dir) → recorded identities ──
@@ -1264,27 +1370,29 @@ while IFS=$'\t' read -r _cand_src cand_s _cand_o _cand_b; do
 done <<< "$("$CC_SELF/cc-state" tab-resolve "$cdir" 2>/dev/null)"
 [ -n "$tref" ] || tuuid=""
 if [ -z "$tref" ]; then
-  # fallback: cmux agent session store — newest session whose cwd IS this dir (covers tabs the
-  # board predates, i.e. rows written before suuid existed)
-  suuid_fb="$(python3 - "$cstore" "$ccan" <<'PY' 2>/dev/null
-import json, sys
-try:
-    d = json.load(open(sys.argv[1]))
-except Exception:
-    sys.exit(0)
-d = d.get("sessions") if isinstance(d, dict) else None
-if not isinstance(d, dict):
-    sys.exit(0)
-import os
-want = os.path.realpath(sys.argv[2])          # the store may hold the LOGICAL /var form
+  # fallback: cmux agent session stores (Claude + Antigravity) — newest session whose cwd IS this
+  # dir (covers tabs the board predates, i.e. rows written before suuid existed)
+  suuid_fb="$(python3 - "$ccan" "$cstore" "$castore" <<'PY' 2>/dev/null
+import json, os, sys
+want = os.path.realpath(sys.argv[1])          # the store may hold the LOGICAL /var form
 best = None
-for v in d.values():
-    if not isinstance(v, dict) or not v.get("cwd"):
+for path in sys.argv[2:]:
+    if not path:
         continue
-    if os.path.realpath(v["cwd"]) != want:
+    try:
+        d = json.load(open(path))
+    except Exception:
         continue
-    if best is None or (v.get("updatedAt") or 0) > (best.get("updatedAt") or 0):
-        best = v
+    d = d.get("sessions") if isinstance(d, dict) else None
+    if not isinstance(d, dict):
+        continue
+    for v in d.values():
+        if not isinstance(v, dict) or not v.get("cwd"):
+            continue
+        if os.path.realpath(v["cwd"]) != want:
+            continue
+        if best is None or (v.get("updatedAt") or 0) > (best.get("updatedAt") or 0):
+            best = v
 if best and best.get("surfaceId"):
     sys.stdout.write(best["surfaceId"])
 PY
@@ -1350,22 +1458,71 @@ else
 fi
 
 # ── ④ close by the STABLE uuid ──
-# A uuid is resolved inside the caller's WORKSPACE CONTEXT: a target in another workspace used to
-# answer "Error: not_found: Surface not found: <uuid>" unless --workspace came along
-# (docs/known-issues.md; this build's read-screen does resolve cross-workspace, so the need is
-# version-dependent). The bare call stays FIRST — it is the shape every caller and test knows, and
-# it is the only one used when the tab is in this workspace — and the workspace the live map just
-# told us about is used only to RETRY what would otherwise be a loud failure.
+# A uuid is resolved inside the caller's WORKSPACE CONTEXT: a target in another workspace answers
+# "Surface not found" unless --workspace comes along (docs/known-issues.md; 0.65 dropped the old
+# not_found: code prefix). The bare call stays FIRST — it is the shape every caller and test knows,
+# and it is the only one used when the tab is in this workspace — and the workspace the live map
+# just told us about is used only to RETRY what would otherwise be a loud failure.
+# cmux 0.65 added a confirmation gate on top: a surface with a LIVE PROCESS (any sub-task tab —
+# its claude is alive by definition) answers rc 1, "confirmation_required: … retry with
+# force=true". Pre-0.65 closed such tabs without asking, and campaign cleanup depends on that
+# semantics, so the SAME form is retried with --force appended — under two hard constraints:
+#   · ONLY on that exact stderr (the `case` match below). Any other failure — not_found, an
+#     unknown flag on an OLD CLI that predates --force (which by construction never says
+#     confirmation_required, so it can never reach the retry) — falls through untouched;
+#   · --surface keeps naming the explicit uuid on EVERY call including the forced one. A bare
+#     `close-surface --force` would default --surface to $CMUX_SURFACE_ID, i.e. force-close the
+#     CALLER itself — the 2026-08-16 incident with kill power (the policy above has already run
+#     by the time any of this fires; force never bypasses it).
+# stderr is captured (ccerr) instead of discarded, and EVERY attempt appends its form label +
+# its own stderr to cclog, so the final ✗ line relays each attempt's words — not only the last
+# one. The 10-06 campaign failures had to be diagnosed from timeline + repro precisely because
+# the old line threw the error text away; keeping just the final attempt would be the same
+# disease one hop later.
 tws="$(_cctabs_where "$live" "$tuuid")"
-if cmux close-surface --surface "$tuuid" >/dev/null 2>&1; then
+ccerr=""; cclog=""
+_ccclose(){ # $1 = form label; rest = the close-surface argv after the subcommand
+  # Entry guard: this helper may only ever close THE uuid step ① resolved, named as an
+  # explicit --surface VALUE. A forgotten label (`_ccclose --surface "$tuuid" --force`) makes
+  # the label eat "--surface"; cmux then silently ignores the leftover positional and falls
+  # back to --surface's default $CMUX_SURFACE_ID — the CALLER — and --force is exactly what
+  # disarms 0.65's own live-process barrier that used to catch such a misfire (2026-08-16,
+  # now with kill power). Refused HERE, before cmux is ever reached; the caller then falls
+  # through to the loud ✗ line below. The comparison is against $tuuid itself, never "any
+  # non-empty value": a different uuid is the same bug wearing a different hat.
+  if [ -z "$tuuid" ] || [ "${2:-}" != "--surface" ] || [ "${3:-}" != "$tuuid" ]; then
+    cclog="${cclog:+$cclog; }$1: internal: refused a close-surface call without --surface $tuuid"
+    return 1
+  fi
+  ccerr="$(cmux close-surface "${@:2}" 2>&1 >/dev/null)"; _cc_cr=$?
+  cclog="${cclog:+$cclog; }$1: ${ccerr:-"(rc $_cc_cr, no stderr)"}"
+  return $_cc_cr
+}
+if _ccclose bare --surface "$tuuid"; then
   echo "✔ closed $tref (uuid $tuuid)"
   exit 0
 fi
-if [ -n "$tws" ] && cmux close-surface --surface "$tuuid" --workspace "$tws" >/dev/null 2>&1; then
-  echo "✔ closed $tref (uuid $tuuid, workspace $tws)"
-  exit 0
+case "$ccerr" in *confirmation_required*)
+  if _ccclose "bare --force" --surface "$tuuid" --force; then
+    echo "  (closed with --force: the tab still had a running process (cmux 0.65 confirmation_required))"
+    echo "✔ closed $tref (uuid $tuuid, forced)"
+    exit 0
+  fi ;;
+esac
+if [ -n "$tws" ]; then
+  if _ccclose "ws $tws" --surface "$tuuid" --workspace "$tws"; then
+    echo "✔ closed $tref (uuid $tuuid, workspace $tws)"
+    exit 0
+  fi
+  case "$ccerr" in *confirmation_required*)
+    if _ccclose "ws $tws --force" --surface "$tuuid" --workspace "$tws" --force; then
+      echo "  (closed with --force: the tab still had a running process (cmux 0.65 confirmation_required))"
+      echo "✔ closed $tref (uuid $tuuid, workspace $tws, forced)"
+      exit 0
+    fi ;;
+  esac
 fi
-echo "✗ cmux close-surface failed for uuid $tuuid${tws:+ (also retried in $tws)}" >&2
+echo "✗ cmux close-surface failed for uuid $tuuid${tws:+ (also retried in $tws)} — $cclog" >&2
 exit 1
 ;;
 
@@ -1380,7 +1537,7 @@ exit 1
 #   nothing is pruned and every unresolved row prints as "dead?" instead of "dead".
 # Usage: cc-dispatch.sh tabs [--all]
 #   (default) only rows this session opened;  --all  every row in the ledger
-# Related env: CC_TABS_FILE (ledger), CC_CALLER_SURFACE_UUID (override for $CMUX_SURFACE_ID)
+# Related env: CC_STATE_DB (ledger), CC_CALLER_SURFACE_UUID (override for $CMUX_SURFACE_ID)
 tabs)
 shift
 tabs_all=""
@@ -1447,7 +1604,7 @@ exit 0
 #      `cld <provider> --resume <uuid> --permission-mode <pm> [--model <m>]` — plain-claude rows
 #      resume without cld; flags not recorded are omitted; rows with NO recorded uuid (pre-feature)
 #      degrade to an idle ccteam tab, visibly listed as such
-#   ④ stale agent-state rows (worktree-status.tsv) cleared for dirs whose tab came back THIS run
+#   ④ stale agent state (the task row's state columns) cleared for dirs whose tab came back THIS run
 #   ⑤ lists BRANCH | summary | dir | disposition first, then ONE y/N (rows to re-open only);
 #      --all skips the confirm AND the repo filter
 #   HARD INVARIANT: step ③ launches in the board's RECORDED dir string verbatim (surface's
@@ -1487,44 +1644,64 @@ sw="${CC_RESUME_SETTLE:-2}"; case "$sw" in ''|*[!0-9]*) sw=2 ;; esac
 # and is dropped by NF>=2; a partial map only costs a duplicate tab here (visible, not destructive),
 # which is why resume does not refuse on it the way the prune does.
 live_pairs="$(_cctabs_livemap | awk -F'\t' 'NF>=2{print $2 "\t" $1}')"
-# session store: claude session id (key) → surfaceId UUID + cwd (+ updatedAt for newest-wins).
-# Absent/unreadable → no native matching at all; every unrestored row simply goes to reopen.
+# session stores: claude + antigravity session id (key) → surfaceId UUID + cwd (+ updatedAt for
+# newest-wins). When CC_CMUX_SESSIONS is overridden (tests), never read the host's live
+# antigravity-hook-sessions.json unless CC_CMUX_AGY_SESSIONS is also set.
 store="${CC_CMUX_SESSIONS:-$HOME/.cmuxterm/claude-hook-sessions.json}"
+if [ -n "${CC_CMUX_SESSIONS:-}" ]; then
+  agystore="${CC_CMUX_AGY_SESSIONS:-}"
+else
+  agystore="${CC_CMUX_AGY_SESSIONS:-$HOME/.cmuxterm/antigravity-hook-sessions.json}"
+fi
 store_rows=""
-if [ -f "$store" ]; then
-  store_rows="$(python3 - "$store" <<'PY' 2>/dev/null
+if [ -f "$store" ] || { [ -n "$agystore" ] && [ -f "$agystore" ]; }; then
+  store_rows="$(python3 - "$store" "$agystore" <<'PY' 2>/dev/null
 import json, sys
-try:
-    d = json.load(open(sys.argv[1]))
-except Exception:
-    sys.exit(0)
-if not isinstance(d, dict):
-    sys.exit(0)
-# The store is NESTED: top level holds activeSessionsBySurface / activeSessionsByWorkspace /
-# sessions / version(int); the per-session records (surfaceId, cwd, updatedAt, keyed by the
-# claude session uuid) live ONE LEVEL DOWN, under d["sessions"]. Descend or bail — iterating
-# the top level would crash on the int version key (AttributeError) and never see a record.
-d = d.get("sessions")
-if not isinstance(d, dict):
-    sys.exit(0)
-for k, v in sorted(d.items(), key=lambda kv: kv[1].get("updatedAt") or 0):
-    if not isinstance(v, dict):
+recs = []
+for kind, path in (("claude", sys.argv[1]), ("agy", sys.argv[2])):
+    if not path:
         continue
-    sid = v.get("surfaceId") or ""
-    cwd = v.get("cwd") or ""
-    if sid and cwd:
-        sys.stdout.write("%s\t%s\t%s\t%s\n" % (sid, k, cwd, v.get("updatedAt") or 0))
+    try:
+        d = json.load(open(path))
+    except Exception:
+        continue
+    if not isinstance(d, dict):
+        continue
+    # The store is NESTED: top level holds activeSessionsBySurface / activeSessionsByWorkspace /
+    # sessions / version(int); the per-session records (surfaceId, cwd, updatedAt, keyed by the
+    # session uuid) live ONE LEVEL DOWN, under d["sessions"]. Descend or bail — iterating
+    # the top level would crash on the int version key (AttributeError) and never see a record.
+    d = d.get("sessions")
+    if not isinstance(d, dict):
+        continue
+    for k, v in d.items():
+        if not isinstance(v, dict):
+            continue
+        sid = v.get("surfaceId") or ""
+        cwd = v.get("cwd") or ""
+        upd = v.get("updatedAt") or 0
+        if sid and cwd:
+            recs.append((upd, sid, k, cwd, kind))
+for upd, sid, k, cwd, kind in sorted(recs, key=lambda r: r[0]):
+    sys.stdout.write("%s\t%s\t%s\t%s\t%s\n" % (sid, k, cwd, upd, kind))
 PY
 )"
 fi
 # canonicalize each store cwd once, then join with live pairs → "canon-cwd<TAB>live-ref<TAB>session-id"
+# Also keep agy_sess_map ("canon-cwd<TAB>session-id") across ALL agy sessions (even when the old
+# surface is dead), so step ③ can reopen unrestored `provider=agy` rows via `agy --conversation <id>`.
 store_map=""
+agy_sess_map=""
 if [ -n "$store_rows" ]; then
-  while IFS=$'\t' read -r sm_surf sm_sess sm_cwd sm_upd; do
+  while IFS=$'\t' read -r sm_surf sm_sess sm_cwd sm_upd sm_kind; do
     [ -n "$sm_surf" ] || continue
     sm_can="$(ccb_canon "$sm_cwd")"; [ -n "$sm_can" ] || sm_can="$sm_cwd"
     store_map="${store_map}${sm_can}	${sm_surf}	${sm_sess}	${sm_upd}
 "
+    if [ "$sm_kind" = "agy" ] && [ -n "$sm_sess" ]; then
+      agy_sess_map="${agy_sess_map}${sm_can}	${sm_sess}
+"
+    fi
   done <<< "$(printf '%s\n' "$store_rows")"
 fi
 cand=""
@@ -1617,7 +1794,7 @@ while IFS="$US" read -r c r_dir r_br r_ref r_task r_largs; do
   fi
   if [ -n "$live_ref" ]; then
     act="restored"
-    [ "$_p" != "" ] && [ "$_p" != "anthropic" ] && act="restored-warn"
+    [ "$_p" != "" ] && [ "$_p" != "anthropic" ] && [ "$_p" != "agy" ] && act="restored-warn"
     # refresh BOTH the short ref and the recorded surface uuid — a restored tab is a NEW surface
     live_uuid="$(printf '%s\n' "$live_pairs" | awk -F'\t' -v r="$live_ref" '$2==r{print $1; exit}')"
     "$CC_SELF/cc-state" task-set-ref "$c" "$live_ref" "$live_uuid"
@@ -1633,8 +1810,23 @@ while IFS="$US" read -r c r_dir r_br r_ref r_task r_largs; do
     n_live=$((n_live+1))
     continue
   fi
-  # (c) no tab anywhere → reopen with the recorded args (degrade to idle when no uuid)
-  if [ -n "$_u" ]; then
+  # (c) no tab anywhere → reopen with the recorded args (agy uses --conversation <id> or --continue;
+  # claude degrades to idle ccteam when no uuid was recorded)
+  if [ "$_p" = "agy" ]; then
+    agy_cid="$_u"
+    if [ -z "$agy_cid" ] && [ -n "$agy_sess_map" ]; then
+      agy_cid="$(printf '%s\n' "$agy_sess_map" | awk -F'\t' -v d="$c" '$1==d{s=$2} END{print s}')"
+      case "$agy_cid" in *[!0-9a-fA-F-]*) agy_cid="" ;; esac
+    fi
+    if [ -n "$agy_cid" ]; then
+      lcmd="agy --conversation $agy_cid"
+    else
+      lcmd="agy --continue"
+    fi
+    [ -n "$_pm" ] && lcmd="$lcmd $(_cc_agy_pm_flags "$_pm")"
+    [ -n "$_m" ] && lcmd="$lcmd --model $_m"
+    act="reopen"
+  elif [ -n "$_u" ]; then
     case "$_p" in
       ""|anthropic|default) lcmd="ccteam" ;;
       *)                    lcmd="cld $_p" ;;
@@ -1691,7 +1883,7 @@ if [ "$n_re" -gt 0 ]; then
     # HARD INVARIANT: $r_dir is the board's RECORDED dir string, passed VERBATIM to surface
     # (--working-directory); never re-resolved from repo/branch — claude keys project identity
     # on the exact path string.
-    out="$(CC_WT_LAUNCH_CMD="$r_cmd" "$HOME/.config/cc-stack/cc-dispatch.sh" surface "$r_dir" "")"
+    out="$(CC_WT_LAUNCH_CMD="$r_cmd" "$CC_SELF/cc-dispatch.sh" surface "$r_dir" "")"
     newref="$(printf '%s\n' "$out" | grep -oE 'surface:[0-9]+' | head -1)"
     # the reopened tab's STABLE uuid (surface prints it; a fresh join covers older output forms)
     newuuid="$(printf '%s\n' "$out" | awk 'match($0,/uuid=[0-9A-Fa-f-]+/){print substr($0,RSTART+5,RLENGTH-5); exit}')"

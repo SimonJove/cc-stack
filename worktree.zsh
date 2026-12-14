@@ -4,8 +4,9 @@
 #                  otherwise <project>/.worktrees/<name>
 #   the chosen base dir is auto-added to the project .gitignore
 #   branch         <prefix>/<name> (default prefix: feat)
-#   files auto-copied into a new worktree (gitignored but needed; space-separated relative paths, no spaces in paths):
-: ${CC_WT_COPY:=".env .env.local .claude/settings.local.json"}
+#   files or dirs auto-copied into a new worktree (gitignored but needed; space-separated relative paths, no
+#   spaces in paths; a dir is copied whole with the symlinks inside it kept; nothing the worktree has is overwritten):
+: ${CC_WT_COPY:=".env .env.local .claude/settings.local.json AGENTS.md .agents"}
 #   dir(s) SHARED across worktrees as independent copies: seeded from the main repo on create, and
 #   merged back into the main repo on gwt-rm (new files folded in; same-name-different-content clashes
 #   preserved as <name>.from-<branch>.<ext>, never overwriting main). Regenerable outputs (*-shots,
@@ -72,11 +73,13 @@ _gwt_bootstrap_wt() {
   fi
   local f
   for f in ${(s: :)CC_WT_COPY}; do
-    if [[ -f "$root/$f" ]]; then
+    if [[ -f "$root/$f" || -d "$root/$f" ]]; then
       # never overwrite: a REUSED branch/worktree may carry its own .env etc. — cc-dispatch.sh's
       # surface path skips existing files too, and the zsh side silently clobbered them (2026-08-21)
       if [[ -e "$wtpath/$f" ]]; then echo "  ↳ kept worktree's own $f"; continue; fi
-      mkdir -p "$wtpath/${f:h}"; cp -p "$root/$f" "$wtpath/$f" && echo "  ↳ copied $f"
+      # -R: a dir entry (.agents) travels whole and the symlinks inside it stay symlinks;
+      # -H: an entry that IS a symlink is still copied as its content, as plain `cp -p` did
+      mkdir -p "$wtpath/${f:h}"; cp -pRH "$root/$f" "$wtpath/$f" && echo "  ↳ copied $f"
     fi
   done
   # if-block, NOT `[[ ... ]] && ...`: that one-liner leaves the function rc=1 whenever
@@ -117,28 +120,31 @@ _gwt_tasks_drop_dir() {
   "$(_gwt_state)" task-drop "$target"
 }
 
-# ── Merged-task archive (worktree-tasks-archive.tsv) ───────────────────────────
+# ── Merged-task archive (the `archive` store) ──────────────────────────────────
 # Rows move here when their branch merges: the row verbatim plus an appended merged-at
 # unix ts. Rendered by gwt-log (cc-board.sh --archive) with the board's columns and repo filter.
 
-# _gwt_archive_branch <branch> [<repo-root>] — move ALL rows whose branch matches into the
-# archive (merged-at appended: 8→9 fields, 7→8) and sweep their status sidecar rows, printing
-# the moved dirs on stdout for this summary. With <repo-root> the archive is repo-scoped
+# _gwt_archive_branch <branch> [<repo-root>] [<merged-into>] — move ALL rows whose branch
+# matches into the archive (merged-at appended: 8→9 fields, 7→8; then merged-into when given)
+# and sweep their status sidecar rows, printing the moved dirs on stdout for this summary.
+# With <repo-root> the archive is repo-scoped
 # (spec §3.5 defect 2's fix): only rows whose dir lives under that root move, so the same
 # branch name in another repo keeps its rows; without it the semantics are today's global
 # match. Called by gwt-merge after a successful merge (or a benign skipped-already-merged),
 # so the board stops showing merged work while gwt-log keeps the history. Failure is LOUD
 # (spec §3.5 defects 4/5, fixed by the facade): rc 1 + stderr, task list left untouched —
-# this shim propagates that rc, never eats it. <merged-into> is Phase A's placeholder: the
-# facade's API takes it, the archive format doesn't store it yet.
+# this shim propagates that rc, never eats it. <merged-into> is where the merge actually
+# LANDED — gwt-merge passes its resolved $target, which --into and a fast-forwarded sibling
+# both make different from the parent recorded at dispatch. Omitted, the archive row keeps
+# its pre-D shape (row + merged-at) exactly.
 _gwt_archive_branch() {
   emulate -L zsh
-  local branch="$1" root="${2:-}"
+  local branch="$1" root="${2:-}" into="${3:-}"
   [[ -n "$branch" ]] || return 0
   local -a ra=()
   [[ -n "$root" ]] && ra=(--repo "$root")
   local out rc
-  out="$("$(_gwt_state)" task-archive "$branch" "" "${ra[@]}")"; rc=$?
+  out="$("$(_gwt_state)" task-archive "$branch" "$into" "${ra[@]}")"; rc=$?
   local -a moved=(${(f)out})
   (( ${#moved} )) && echo "  ↳ archived ${#moved} record(s) for $branch (see gwt-log)"
   return $rc
@@ -212,10 +218,10 @@ gwt-ls() { git worktree list }
 #   cc-board.sh in bash so the SAME implementation works from any shell (Claude's non-interactive
 #   Bash included — the old zsh-only render silently printed nothing there). Args are forwarded
 #   (--all: rows from every repo, not just the current one).
-#   data source 1: $CC_TASKS_FILE, appended by cc-dispatch.sh surface whenever it opens a tab
+#   data source 1: the tasks store, appended by cc-dispatch.sh surface whenever it opens a tab
 #     fields: time \t branch \t surface \t dir \t caller-tab \t task-summary \t parent-branch \t
 #             launch-args (uuid/provider/pm/model — what gwt-resume replays; empty on old rows)
-#   data source 2: $CC_STATUS_FILE sidecar (dir \t state \t unix-ts), written by cc-hooks.sh status on
+#   data source 2: the agent-state columns (dir \t state \t unix-ts), written by cc-hooks.sh status on
 #     UserPromptSubmit/Stop/permission-Notification → STATUS column, joined on dir. idle = not-running,
 #     NOT done — "ready" still comes only from gwt-done + a clean tree (gwt-tree), never from here.
 #   Output contract (unchanged since the zsh original): header has TAB before STATUS; STATUS
@@ -232,7 +238,7 @@ gwt-status() {
   return $?
 }
 
-# gwt-log — render the merged-task archive (worktree-tasks-archive.tsv): same columns and repo
+# gwt-log — render the merged-task archive (the `archive` store): same columns and repo
 #   filter as gwt-status, fed by the rows gwt-merge moved out of the live board on merge.
 gwt-log() {
   emulate -L zsh
@@ -505,7 +511,7 @@ gwt-merge() {
   fi
   local mrc=$?
   if (( mrc == 0 )); then
-    _gwt_archive_branch "$child" "$root"   # repo-scoped: another repo's same-name branch keeps its rows (defect 2)
+    _gwt_archive_branch "$child" "$root" "$target"   # repo-scoped (defect 2) + records where it landed
     echo "  (cleanup when ready: gwt-rm ${child#feat/} --branch)"
   fi
   return $mrc
@@ -560,7 +566,7 @@ cc-stack · worktree sub-task commands
                                          RECORDED stable surface uuid — never a short ref, which drifts)
   gwt-prune                              compact the task list (drop dead records + keep newest per dir)
   gwt-clean                              git worktree prune + show current state
-  gwt-provider <name>                    set which AI provider starts NEW sub-tasks: gwt-provider kimi|glm|anthropic (existing sub-tasks unchanged); no arg shows current + available
+  gwt-provider <name>                    set which AI provider starts NEW sub-tasks: gwt-provider kimi|glm|agy|anthropic (existing sub-tasks unchanged); no arg shows current + available
 Note: telling the main Claude to "open a worktree / spin off a sub-task" auto-triggers the hook to open a parallel tab;
       sub-tasks default to auto mode (investigate, then edit — no approval gate; prefix CC_WT_PERMISSION_MODE=plan to
       force the old plan gate); commit/merge/cleanup all require human authorization.
@@ -726,10 +732,11 @@ gwt-clean() {
   echo "  (delete one with: gwt-rm <name> [--branch])"
 }
 
-# gwt-provider [kimi|glm|anthropic|default] — choose which AI provider starts NEW worktree sub-tasks.
+# gwt-provider [kimi|glm|agy|anthropic|default] — choose which AI provider/runner starts NEW worktree sub-tasks.
 #   Provider env is process-local, so this only affects sub-tasks spawned AFTER the change; already-running
 #   sub-tasks keep whatever they launched with. No arg → show current + available providers.
-#     <provider>   start new sub-tasks on that provider (must exist as $provdir/<provider>.sh)
+#     <provider>   start new sub-tasks on that claude provider (must exist as $provdir/<provider>.sh)
+#     agy          start new sub-tasks with Antigravity CLI (`agy --mode ... -i ...`)
 #     anthropic    default — cmux claude-teams on the official/current-env provider
 #     default      alias for anthropic
 _gwt_provider_file() { echo "${CC_LAUNCH_FILE:-$HOME/.config/cc-stack/launch}" }
@@ -744,8 +751,8 @@ gwt-provider() {
   if [[ -d "$provdir" ]]; then for p in "$provdir"/*.sh(N); do provs+=("${${p:t}:r}"); done; fi
   if (( $# == 0 )); then
     echo "current provider: $cur"
-    (( ${#provs[@]} )) && echo "available:        ${provs[*]} anthropic(default)"
-    echo "usage: gwt-provider <provider>   (e.g. kimi, glm, anthropic)"
+    echo "available:        ${provs:+$provs }agy anthropic(default)"
+    echo "usage: gwt-provider <provider>   (e.g. kimi, glm, agy, anthropic)"
     return 0
   fi
   local provider="$1"
@@ -755,8 +762,12 @@ gwt-provider() {
     printf 'anthropic\n' > "$f"
     echo "✔ new sub-tasks will use provider: anthropic (default)"
     return 0; fi
+  if [[ "$provider" == "agy" ]]; then
+    printf 'agy\n' > "$f"
+    echo "✔ new sub-tasks will use provider: agy (Antigravity CLI; existing sub-tasks unchanged)"
+    return 0; fi
   if [[ ! -f "$provdir/$provider.sh" ]]; then
-    echo "✗ no such provider: $provider; available: ${provs[*]:-(none)} anthropic(default)"; return 1; fi
+    echo "✗ no such provider: $provider; available: ${provs:+$provs }agy anthropic(default)"; return 1; fi
   printf '%s\n' "$provider" > "$f"
   echo "✔ new sub-tasks will use provider: $provider (existing sub-tasks unchanged)"
 }

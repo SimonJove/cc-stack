@@ -247,7 +247,7 @@ gwt-rm <name> [--branch] [--close] [--force]
                                #   single destructive switch and covers the working tree and the branch alike
 gwt-prune                      # compact the task list (drop dead records + keep newest per dir)
 gwt-clean                      # git worktree prune + show current state
-gwt-provider <name>            # set AI provider for NEW sub-tasks: kimi|glm|anthropic (team mode either way; existing unchanged); no arg lists current + available
+gwt-provider <name>            # set AI provider/runner for NEW sub-tasks: kimi|glm|agy|anthropic (existing unchanged); no arg lists current + available
 gwt-help                       # command cheatsheet
 gwt-test                       # run the smoke test (self-check for regressions after editing cc-stack)
 ```
@@ -261,12 +261,13 @@ gwt-test                       # run the smoke test (self-check for regressions 
 When your main provider gets rate-limited mid-session, switch which provider cc-stack uses to start **new** sub-tasks. Already-running sub-tasks keep their launch-time provider (env is process-local), so nothing in flight is disturbed.
 
 ```
-gwt-provider               # show current provider + available (e.g. glm, kimi, anthropic)
-gwt-provider kimi           # NEW sub-tasks now start on the kimi provider
-gwt-provider anthropic      # back to default
+gwt-provider               # show current provider + available (e.g. glm, kimi, agy, anthropic)
+gwt-provider kimi          # NEW sub-tasks now start on the kimi provider
+gwt-provider agy           # NEW sub-tasks now start with Antigravity CLI (`agy --mode ... -i ...`)
+gwt-provider anthropic     # back to default
 ```
 
-Every sub-task still launches in **team mode** (`cmux claude-teams`) regardless of provider — `gwt-provider` only changes which AI backend answers; kimi / glm / anthropic are identical apart from the provider. This just rewrites `~/.config/cc-stack/launch`; the main session and any already-open sub-task tabs are untouched. For a one-off session on another provider, open a cmux tab and run `cld <provider>` directly.
+Claude providers (`kimi` / `glm` / `anthropic`) still launch in **team mode** (`cmux claude-teams`) — `gwt-provider` only changes which AI backend answers. Choosing **`agy`** launches new sub-tasks with the **Antigravity CLI** (`agy`) inside the same worktree/cmux workflow (skipping `~/.claude.json` pre-trust; mapping `CC_WT_PERMISSION_MODE` to `--mode auto|plan|accept-edits` / `--dangerously-skip-permissions`; tracking `working`/`idle` via `~/.gemini/config/hooks.json` → `cc-hooks.sh agy-status`; resuming via `agy --conversation <id>` or `agy --continue`; and instructing the sub-task to use `BypassSandbox: true` when calling `cc-dispatch.sh send` / `gwt-done` because cmux's Unix socket sits outside `agy`'s terminal sandbox). This just rewrites `~/.config/cc-stack/launch`; the main session and any already-open sub-task tabs are untouched. For a one-off session on another provider, open a cmux tab and run `cld <provider>` directly (or set `CC_WT_PROVIDER=agy` on a single dispatch).
 
 ---
 
@@ -277,16 +278,13 @@ Every sub-task still launches in **team mode** (`cmux claude-teams`) regardless 
 | `CC_WT_PROMPT` | (none) | The **first message** for the sub-task when creating a worktree; multi-line supported. **It is what turns a `git worktree add` into a dispatch**: without it the hook opens no tab at all and skips silently (`gwt-claude` / `gwt-resume` still open tabs on their own). |
 | `CC_WT_PERMISSION_MODE` | `auto` | The sub-task claude's `--permission-mode`. Set `plan` for the plan-first approval gate. Also accepted as a **prefix token on the `git worktree add` line** (the hook parses it out of the command text, like `CC_WT_PROMPT` — an env prefix alone never reaches the hook process). Whitelist: `plan` `auto` `acceptEdits` `bypassPermissions` `manual` `dontAsk`; anything else falls back to `auto`. |
 | `CC_WT_PRETRUST` | `1` | Whether to pre-trust the worktree dir (skip the trust prompt). Set `0` to disable (falls back to screen-scrape confirmation). |
-| `CC_WT_COPY` | `.env .env.local .claude/settings.local.json` | Files copied from the main repo into a new worktree (space-separated, no spaces in paths). |
+| `CC_WT_COPY` | `.env .env.local .claude/settings.local.json AGENTS.md .agents` | Files or directories copied from the main repo into a new worktree (space-separated, no spaces in paths). A directory is copied whole, keeping the symlinks inside it; an entry the worktree already has (e.g. a tracked `AGENTS.md`) is never overwritten. |
 | `CC_WT_SHARE` | `scratchpad/e2e` | Gitignored dir(s) shared across worktrees as **independent copies**: seeded into a new worktree on create, merged back into the main repo on `gwt-rm` (never overwrites main; clashes kept as `<name>.from-<branch>.<ext>`). Space-separated; **export** it to customize, exported-empty (`""`) disables. |
 | `CC_WT_MODEL` | (none) | Optional `--model` pin for a sub-task launch; recorded in the row's launch-args and replayed by `gwt-resume`. Charset-whitelisted (letters/digits/`.`/`_`/`-`/`[`/`]`); anything else is dropped, never interpolated into the typed command. |
 | `CC_CMUX_SESSIONS` | `~/.cmuxterm/claude-hook-sessions.json` | cmux agent session store read by `gwt-resume` to match restored tabs (session id → surface + cwd). Override for tests. |
 | `CC_RESUME_SETTLE` | `2` | Seconds `gwt-resume` waits after `cmux restore-session` for restored surfaces to register (0 in tests). |
-| `CC_STATE_DB` | `~/.config/cc-stack/cc-state.db` | **The state library** — one sqlite file (WAL) holding all four stores. The four `CC_*_FILE` paths below are only where the pre-library TSVs are *imported from*, once, on first use. |
-| `CC_TASKS_FILE` | `~/.config/cc-stack/worktree-tasks.tsv` | Task list path (rarely changed). **If you move it, move the whole store set**: a legacy ledger is imported only when it sits in the same directory as `CC_STATE_DB`, so one left behind is never imported and its rows are invisible. `cc-state` says so on stderr and names the fix (`cc-state load tasks <path>`) rather than leaving the board silently empty. |
-| `CC_TABS_FILE` | `~/.config/cc-stack/opened-tabs.tsv` | Opened-tabs ledger: every tab this stack opened (surface uuid, owner surface uuid, dir, session uuid, ts). Written by `cc-dispatch.sh surface`/`workspace`, read by `close` / `tabs` (override for tests). |
-| `CC_STATUS_FILE` | `~/.config/cc-stack/worktree-status.tsv` | Agent-state sidecar written by `cc-hooks.sh status`, read by the board's STATUS column (override for tests). |
-| `CC_ARCHIVE_FILE` | `~/.config/cc-stack/worktree-tasks-archive.tsv` | Merged-task archive written on `gwt-merge`, rendered by `gwt-log` / `cc-board.sh --archive` (override for tests). |
+| `CC_STATE_DB` | `~/.config/cc-stack/cc-state.db` | **The state library** — one sqlite file (WAL) holding every store (tasks, agent-state, merged-task archive, opened-tabs). It is the *only* path knob for state: the pre-library TSVs are imported once, on first use, from **the library's own directory** (`worktree-tasks.tsv`, `worktree-status.tsv`, `worktree-tasks-archive.tsv`, `opened-tabs.tsv`). Point this somewhere and the whole store set moves with it. |
+| ~~`CC_TASKS_FILE`~~ ~~`CC_STATUS_FILE`~~ ~~`CC_ARCHIVE_FILE`~~ ~~`CC_TABS_FILE`~~ | — | **Retired.** They used to point each store at its own path, which meant the five paths could be aimed at different directories and a caller that set only some of them silently built a library from — and renamed away — the ledgers next door. `cc-state` prints a one-line notice naming the fix (`cc-state load <store> <path>`) if it still finds one of them exported, and otherwise ignores it. |
 | `CC_LAUNCH_FILE` | `~/.config/cc-stack/launch` | Written by `gwt-provider`; the provider name for NEW sub-tasks (`kimi`, `glm`, or `anthropic`/empty=default). Override path for tests. |
 | `CC_MERGE_MESSAGE` | (conventional default) | Merge commit message for `gwt-merge` / `do-merge` (`--message` flag wins over this over the `chore: merge <child> into <target>` default — use it in repos that cap the subject, e.g. at 72 chars). |
 
