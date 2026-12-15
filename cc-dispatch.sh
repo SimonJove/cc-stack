@@ -712,6 +712,68 @@ _cc_ident_field(){ # $1 = `cmux identify` json, $2 = a field of its .caller → 
   printf '%s' "${1:-}" | python3 -c 'import json,sys; print((json.load(sys.stdin).get("caller") or {}).get(sys.argv[1],""))' "${2:-}" 2>/dev/null
 }
 
+# A background dispatcher can be unrelated to the tab the user is viewing.
+# Snapshot the foreground immediately before each operation that can select a tab.
+_cc_front_tab(){
+  cmux identify --no-caller --id-format both --json 2>/dev/null | python3 -c '
+import json, sys, uuid
+front = json.load(sys.stdin)["focused"]
+print(*(str(uuid.UUID(front[k])).upper() for k in ("surface_id", "workspace_id")))
+' 2>/dev/null
+}
+
+_cc_restore_tab(){
+  local tab ws
+  read -r tab ws <<< "$1"
+  [ -n "$tab" ] && [ -n "$ws" ] && [ -n "$suuid" ] || return 0
+  [ "$tab" != "$(_cctabs_uc "$suuid")" ] || return 0
+  # Check both identities together. A closed original tab or a manual switch
+  # to another tab cancels the restore. Never fall back to the parent.
+  cmux identify --surface "$tab" --workspace "$ws" --id-format both --json 2>/dev/null |
+    python3 -c '
+import json, sys
+tab, ws, child = sys.argv[1:]
+info = json.load(sys.stdin)
+original = info["caller"]
+live = (original["surface_id"].upper(), original["workspace_id"].upper())
+if live != (tab, ws) or info["focused"]["surface_id"].upper() != child.upper():
+    sys.exit(1)
+' "$tab" "$ws" "$suuid" 2>/dev/null || return 0
+  cmux focus-panel --panel "$tab" --workspace "$ws" >/dev/null 2>&1 ||
+    echo "⚠ cmux could not restore the previously focused tab" >&2
+}
+
+# Return "ok" if the child is already last, otherwise the final zero-based
+# index in the direct parent's pane. Never infer the pane from UI focus.
+_cc_child_slot(){
+  cmux list-pane-surfaces --workspace "$caller_ws" --pane "$caller_pane" --id-format both --json 2>/dev/null |
+    python3 -c '
+import json, sys
+ws, pane, parent, child = sys.argv[1:]
+data = json.load(sys.stdin)
+if data["workspace_ref"] != ws or data["pane_ref"] != pane:
+    sys.exit(1)
+rows = sorted(data["surfaces"], key=lambda row: row["index"])
+ids = [row["id"].upper() for row in rows]
+if [r["index"] for r in rows] != list(range(len(rows))) or len(set(ids)) != len(ids):
+    sys.exit(1)
+if parent.upper() == child.upper() or not {parent.upper(), child.upper()}.issubset(ids):
+    sys.exit(1)
+print("ok" if ids[-1] == child.upper() else len(ids) - 1)
+' "$caller_ws" "$caller_pane" "$csuuid" "$suuid" 2>/dev/null
+}
+
+_cc_place_child(){
+  local slot before
+  [ -n "$caller_pane" ] && [ -n "$suuid" ] && [ -n "$csuuid" ] || return 1
+  slot="$(_cc_child_slot)" || return 1
+  [ "$slot" = ok ] && return 0
+  before="$(_cc_front_tab)"
+  cmux reorder-surface --surface "$suuid" --index "$slot" --workspace "$caller_ws" --focus false >/dev/null 2>&1
+  _cc_restore_tab "$before"
+  [ "$(_cc_child_slot)" = ok ]
+}
+
 # Map cc-stack's permission-mode vocabulary (plan|auto|acceptEdits|bypassPermissions|manual|dontAsk)
 # to Antigravity CLI (`agy`) flags. Shared by `surface` and `resume` so launch and replay never drift.
 _cc_agy_pm_flags(){
@@ -949,6 +1011,7 @@ caller_pane="$(_cc_ident_field "$ident" pane_ref)"
 #   flag simply print the ref; the list-pane-surfaces join below fills the uuid in.
 ref=""; nsout=""
 for _ in 1 2 3 4 5; do
+  before_open="$(_cc_front_tab)"
   if [ -n "$caller_ws" ] && [ -n "$caller_pane" ]; then
     nsout="$(cmux new-surface --type terminal --working-directory "$abspath" --focus false --workspace "$caller_ws" --pane "$caller_pane" --id-format both 2>/dev/null)"
   elif [ -n "$caller_ws" ]; then
@@ -962,16 +1025,6 @@ for _ in 1 2 3 4 5; do
 done
 [ -n "$ref" ] || { _fail "cmux new-surface failed to open a tab"; exit 1; }
 
-# Keep the child beside the parent that dispatched it. cmux otherwise chooses the insertion index
-# from mutable UI state, so background/nested dispatches can appear at the end or beside whichever
-# tab the human most recently focused. Placement is fail-soft after creation: an ordering hiccup
-# must not turn an already-open tab into an abandoned worktree with no agent, but it is breadcrumbed.
-if [ -n "$caller_surface" ] && [ -n "$caller_ws" ]; then
-  if ! cmux reorder-surface --surface "$ref" --after "$caller_surface" --workspace "$caller_ws" --focus false >/dev/null 2>&1; then
-    _fail "opened $ref, but could not place it immediately after caller $caller_surface"
-  fi
-fi
-
 # The child tab's own STABLE surface uuid (board field suuid; see cc-board.sh). Parsed off the
 # new-surface line by FIELD position (never a sed pattern mixing literal parens with wildcards —
 # see docs/known-issues.md, BSD sed), with a list-pane-surfaces join as the fallback.
@@ -979,6 +1032,7 @@ suuid="$(printf '%s\n' "$nsout" | awk '{for(i=1;i<NF;i++) if ($i ~ /^surface:[0-
 [ -n "$suuid" ] || suuid="$(cmux list-pane-surfaces --id-format both 2>/dev/null | sed 's/^\*//' \
   | awk -v r="$ref" 'NF>=2 && $1==r{print $2; exit}')"
 case "$suuid" in *[!0-9A-Fa-f-]*) suuid="" ;; esac    # never record anything but a plain uuid
+_cc_restore_tab "$before_open"
 
 # Opened successfully. Register the placeholder board row NOW and stamp the dedup marker.
 # state-model §3.1 (window A): the row used to be written at the END of the dispatch — after the
@@ -1006,14 +1060,22 @@ fi
 # a dispatch that failed by here must leave nothing that eats the retry.
 "$CC_SELF/cc-state" task-mark-opened "$abspath"
 
+# Append only the new tab at the far right of the parent's pane. A placement
+# failure must never abandon an already-open tab or cause a second launch.
+if [ -n "$caller_surface" ] && [ -n "$caller_ws" ] && ! _cc_place_child; then
+  _fail "opened $ref, but could not place it at the end of the pane for $caller_surface"
+fi
+
 # Wait for the shell to be ready (only counts once the marker command's OUTPUT appears, avoiding the shell-init race)
 # RDY stays a RAW send by decision (2026-08-15): the target is the fresh SHELL, not a claude TUI —
 # no pattern can recognize a shell prompt, so cc-send would fail-open on every dispatch (one wasted
 # read-screen + a misleading "renderer drift" breadcrumb). The tab is milliseconds old and
 # unfocused; there is no human typing to collide with.
 ready=""
+before_ready="$(_cc_front_tab)"
 cmux send     --surface "$ref" 'echo RDY$((20+2))' >/dev/null 2>&1
 cmux send-key --surface "$ref" Enter               >/dev/null 2>&1
+_cc_restore_tab "$before_ready"
 for _ in $(seq 1 40); do
   if cmux read-screen --surface "$ref" --lines 20 2>/dev/null | grep -q 'RDY22'; then ready=1; break; fi
   sleep 0.25
@@ -1093,6 +1155,7 @@ if [ "$agent" = codex ]; then
 fi
 mflag=""; [ -n "$mdl" ] && mflag=" --model $mdl"
 launch_failed=""
+before_launch="$(_cc_front_tab)"
 
 if [ -n "$rsmode" ]; then
   # Resume mode: CC_WT_LAUNCH_CMD arrives fully composed from the recorded args (uuid/provider/
@@ -1160,6 +1223,7 @@ else
   ( export CC_SEND_QUIET=1 CC_SEND_NOVERIFY=1; _ccsend "$ref" "$launch" ) >/dev/null 2>&1 || launch_failed=1
 fi
 fi
+_cc_restore_tab "$before_launch"
 
 # Fallback: in case pre-trust didn't take effect (concurrency / schema change), still screen-scrape to confirm "trust this folder".
 # Early exit when the agent TUI is already up (its footer hint is visible) — pre-trust worked, no dialog is coming.

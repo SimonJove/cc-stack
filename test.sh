@@ -4180,7 +4180,13 @@ case "$1" in
   list-workspaces)
     [ -n "${CC_35_NOWS:-}" ] && exit 0
     printf '* workspace:1  fake  [selected]\n' ;;
-  list-pane-surfaces) cat "${CC_35_LIVE:-/dev/null}" 2>/dev/null ;;
+  list-pane-surfaces)
+    if [[ "$*" == *--json* ]]; then
+      child_index=1
+      if [[ -z "${CC_35_REORDER_FAIL:-}" ]] && grep -q '^REORDER|.* --index 2 ' "$CC_35_LOG"; then child_index=2; fi
+      printf '{"workspace_ref":"workspace:1","pane_ref":"pane:7","surfaces":[{"id":"%s","index":0},{"id":"99999999-7777-7777-7777-%012d","index":%d},{"id":"AAAAAAAA-0000-0000-0000-000000000003","index":%d}]}\n' \
+        "$CC_CALLER_SURFACE_UUID" "$(cat "${CC_35_LOG}.nscnt")" "$child_index" "$((3-child_index))"
+    else cat "${CC_35_LIVE:-/dev/null}" 2>/dev/null; fi ;;
   new-surface)
     n=$(cat "${CC_35_LOG}.nscnt" 2>/dev/null || echo 500); n=$((n+1)); echo "$n" > "${CC_35_LOG}.nscnt"
     printf 'NEWSURF|surface:%s|%s\n' "$n" "$*" >> "$CC_35_LOG"
@@ -4251,8 +4257,8 @@ eq "35 identify is pinned to the stable caller uuid" \
   "$(grep -c '^IDENTIFY|--surface CCCCCCCC-3333-3333-3333-333333333333$' "$CC_35_LOG")" "1"
 eq "35 child tab opens in the caller pane" "$(grep -c 'NEWSURF.*--pane pane:7' "$CC_35_LOG")" "1"
 eq "35 child creation stays in the background" "$(grep -c 'NEWSURF.*--focus false' "$CC_35_LOG")" "1"
-eq "35 child tab is immediately right of its caller" \
-  "$(grep -c '^REORDER|--surface surface:501 --after surface:9 --workspace workspace:1 --focus false$' "$CC_35_LOG")" "1"
+eq "35 append the new child after all existing tabs without taking focus" \
+  "$(grep -c '^REORDER|--surface 99999999-7777-7777-7777-000000000501 --index 2 --workspace workspace:1 --focus false$' "$CC_35_LOG")" "1"
 # (Task 8) the dispatch row's assertions read through the facade — task-get picks the dir's
 # newest row (what the old '$4==d' awk selected); TF35 is a section-local file, so the read
 # is env-scoped to it. Expected values unchanged.
@@ -4276,7 +4282,7 @@ env PATH="$S35:$OP35" TMPDIR="$TMPDIR" CC_STATE_DB="$DB_35" \
 ord35_rc=$?
 eq "35 reorder failure does not abandon the opened child" "$ord35_rc/$(grep -c 'SEND|.*ccteam' "$CC_35_LOG")" "0/1"
 eq "35 reorder failure leaves a placement breadcrumb" \
-  "$(grep -c 'could not place it immediately after caller surface:9' "$S35/fail-order" 2>/dev/null)" "1"
+  "$(grep -c 'could not place it at the end of the pane for surface:9' "$S35/fail-order" 2>/dev/null)" "1"
 
 # H2 window: a fresh marker silently eats the retry; a 121s-stale one lets it through
 n35b=$(grep -c 'NEWSURF' "$CC_35_LOG")
@@ -5921,7 +5927,11 @@ case "$1" in
   identify) echo '{ "caller": { "surface_ref": "surface:10", "pane_ref": "pane:1", "workspace_ref": "workspace:1" } }' ;;
   restore-session) printf 'RESTORE-SESSION\n' >> "$CC_FAKE_LOG" ;;
   list-workspaces) printf '* workspace:1  main\n' ;;
-  list-pane-surfaces) cat "${CC_FAKE_LIVE:-/dev/null}" 2>/dev/null ;;
+  list-pane-surfaces)
+    if [[ "$*" == *--json* ]]; then
+      printf '{"workspace_ref":"workspace:1","pane_ref":"pane:1","surfaces":[{"id":"%s","index":0},{"id":"AAAAAAAA-4040-4040-4040-%012d","index":1}]}\n' \
+        "$CC_CALLER_SURFACE_UUID" "$(cat "${CC_FAKE_LOG}.nscnt")"
+    else cat "${CC_FAKE_LIVE:-/dev/null}" 2>/dev/null; fi ;;
   new-surface)
     n=$(cat "${CC_FAKE_LOG}.nscnt" 2>/dev/null || echo 400); n=$((n+1)); echo "$n" > "${CC_FAKE_LOG}.nscnt"
     printf 'NEWSURF|surface:%s|%s\n' "$n" "$*" >> "$CC_FAKE_LOG"
@@ -5966,6 +5976,7 @@ eq "40a launches agy --mode plan -i"         "$(grep -cF -- 'agy --mode plan --m
 eq "40a never passes --session-id to agy"    "$(grep -c -- '--session-id' "$CC_FAKE_LOG")" "0"
 eq "40a skips ~/.claude.json pre-trust"      "$(grep -cF "$WT40" "$TCFG40")" "0"
 eq "40a no failure or calibration crumb"     "$(wc -l < "$FAIL40" | tr -d ' ')" "0"
+eq "40a leaves the rightmost agy tab in place" "$(grep -c '^REORDER|' "$CC_FAKE_LOG")" "0"
 eq "40a prompt teaches BypassSandbox send"   "$(grep -oF 'BypassSandbox: true' "$CC_FAKE_LOG.prompt" | wc -l | tr -d ' ')" "2"
 eq "40a prompt mentions AGENTS.md/GEMINI.md" "$(grep -cF 'AGENTS.md / GEMINI.md / CLAUDE.md' "$CC_FAKE_LOG.prompt")" "1"
 eq "40a prompt includes caller backchannel"  "$(grep -cF 'cc-dispatch.sh send surface:10' "$CC_FAKE_LOG.prompt")" "1"

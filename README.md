@@ -104,6 +104,10 @@ The Claude Code hook for `git worktree add` does not run in Codex.
   `--sandbox workspace-write --ask-for-approval on-request`. Set `CC_WT_PERMISSION_MODE=plan`
   for a read-only investigation. Other modes keep the workspace sandbox. Approve any directory
   trust prompt in the child tab. The dispatcher leaves Codex trust settings unchanged.
+- **Tab order and focus.** Each child opens at the far right of its direct parent's pane,
+  after all existing tabs. Nested tasks follow the same rule. If cmux selects the new tab
+  during creation, placement or startup, the dispatcher restores the tab you were viewing.
+  It leaves a switch to another tab alone. Placement failures are logged and launch continues.
 - **Reporting.** The brief includes the parent surface UUID for `cc-dispatch.sh send` and the
   path to `gwt-done`. If the sandbox blocks cmux or shared Git metadata, request approval for
   that command. The board labels Codex tasks and uses cmux hook records for their activity.

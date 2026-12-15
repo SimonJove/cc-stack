@@ -18,14 +18,46 @@ echo "$*" >> "$HOME/log"
 case "$1" in
   ping|restore-session|move-surface|notify) exit 0 ;;
   identify)
-    if [[ "$CMUX_WORKSPACE_ID" == "$WORKSPACE" && "$CMUX_SURFACE_ID" == "$PARENT" && "$3" == "$PARENT" ]]; then
+    if [[ "$2" == --no-caller || ( "$2" == --surface && "$4" == --workspace ) ]]; then
+      [[ -s "$HOME/front" ]] || exit 1
+      echo "{\"focused\":{\"workspace_id\":\"$WORKSPACE\",\"surface_id\":\"$(cat "$HOME/front")\"},"
+      if [[ "$2" == --surface && ! -f "$HOME/closed" ]]; then
+        echo "\"caller\":{\"workspace_id\":\"$5\",\"surface_id\":\"$3\"}}"
+      else echo '"caller":null}'; fi
+    elif [[ "$CMUX_WORKSPACE_ID" == "$WORKSPACE" && "$CMUX_SURFACE_ID" == "$PARENT" && "$3" == "$PARENT" ]]; then
       echo "{\"caller\":{\"workspace_id\":\"$WORKSPACE\",\"surface_id\":\"${IDENTIFIED:-$PARENT}\",\"surface_type\":\"terminal\",\"workspace_ref\":\"workspace:4\",\"surface_ref\":\"surface:7\",\"pane_ref\":\"pane:5\"}}"
     elif [[ "$CMUX_WORKSPACE_ID" == "workspace:4" && "$CMUX_SURFACE_ID" == "$PARENT" ]]; then
       echo '{"caller":{"workspace_ref":"workspace:4","surface_ref":"surface:7","pane_ref":"pane:5"}}'
     else echo '{"caller":null}'; fi ;;
-  new-surface) echo "OK surface:8 ($CHILD) pane:5 (p) workspace:4 (w)" ;;
+  new-surface)
+    [[ "$JUMP" == *create* ]] && echo "$CHILD" > "$HOME/front"
+    [[ "$JUMP" == *manual* ]] && echo "$PARENT" > "$HOME/front"
+    echo "OK surface:8 ($CHILD) pane:5 (p) workspace:4 (w)" ;;
+  focus-panel)
+    [[ "$2" == --panel && "$4" == --workspace && "$5" == "$WORKSPACE" ]] || exit 1
+    echo "$3" > "$HOME/front" ;;
   list-workspaces) echo '* workspace:4 test' ;;
-  list-pane-surfaces) cat "$HOME/live" ;;
+  list-pane-surfaces)
+    if [[ "$*" != *--json* ]]; then cat "$HOME/live"
+    elif [[ -f "$HOME/pane" ]]; then cat "$HOME/pane"
+    else printf '{"workspace_ref":"workspace:4","pane_ref":"pane:5","surfaces":[{"id":"%s","index":0},{"id":"%s","index":1}]}\n' "$PARENT" "$CHILD"; fi ;;
+  reorder-surface)
+    [[ "$JUMP" == *move* ]] && echo "$CHILD" > "$HOME/front"
+    if [[ "$4" == --index && -f "$HOME/pane" && ! -f "$HOME/stuck" ]]; then
+      python3 - "$HOME/pane" "$3" "$5" <<'PY'
+import json, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+pane = json.loads(path.read_text())
+rows = pane["surfaces"]
+tab = next(row for row in rows if row["id"].upper() == sys.argv[2].upper())
+rows.remove(tab)
+rows.insert(int(sys.argv[3]), tab)
+for i, row in enumerate(rows):
+    row["index"] = i
+path.write_text(json.dumps(pane))
+PY
+    fi ;;
   read-screen)
     echo RDY22
     if [ -f "$HOME/draft" ]; then echo "› human draft"; mv "$HOME/draft" "$HOME/held"
@@ -35,8 +67,10 @@ case "$1" in
     [ -e "$HOME/draft" ] && touch "$HOME/collision"
     case "$4" in
       "cmux codex-teams "*)
+        [[ "$JUMP" == *launch* ]] && echo "$CHILD" > "$HOME/front"
         [ -e "$HOME/reject" ] && exit 1
         zsh -fc "$4" ;;
+      "echo RDY"*) [[ "$JUMP" == *ready* ]] && echo "$CHILD" > "$HOME/front" ;;
     esac ;;
   codex-teams) shift; printf '%s\0' "$@" > "$HOME/args" ;;
   send-key) echo "$*" >> "$HOME/keys" ;;
@@ -202,10 +236,12 @@ class Codex(unittest.TestCase):
         (self.home / "provider").write_text("agy\n")
         self.dispatch("wt-claude", "line", BRIEF, "--base", "campaign", "--agent", "codex")
         grandchild = "DDDDDDDD-4444-4444-4444-DDDDDDDDDDDD"
+        self.pane(PARENT, CHILD, grandchild, SESSION)
         self.dispatch("wt-claude", "nested", BRIEF, "--base", "feat/line", "--agent", "codex",
                       cwd=self.wt, CMUX_SURFACE_ID=CHILD, PARENT=CHILD, CHILD=grandchild)
         nested = self.wt.parent / "nested"
         self.assertIn("cc-dispatch.sh send " + CHILD, self.args()[-1])
+        self.assertEqual(self.tabs(), [PARENT, CHILD, SESSION.upper(), grandchild])
         self.assertEqual(self.row(nested)[6:], ["feat/line", "provider=codex:pm=auto:csuuid=" +
                                                 CHILD + ":suuid=" + grandchild])
         self.assertEqual(self.row(self.wt)[6], "campaign")
@@ -291,14 +327,96 @@ esac
         self.assertIn("csuuid=" + PARENT, self.row(self.wt)[7])
         log = (self.home / "log").read_text()
         self.assertIn("identify --surface " + PARENT + " --id-format both", log)
+        self.assertIn("list-pane-surfaces --workspace workspace:4 --pane pane:5", log)
+        self.assertNotIn("reorder-surface", log)
         self.assertIn("--workspace workspace:4 --pane pane:5", log)
         self.assertNotIn("NO parent", result.stderr)
+
+    def pane(self, *ids, pane="pane:5"):
+        rows = [dict(id=uid.lower(), index=i) for i, uid in enumerate(ids)]
+        (self.home / "pane").write_text(json.dumps(dict(workspace_ref="workspace:4", pane_ref=pane, surfaces=rows)))
+
+    def tabs(self):
+        pane = json.loads((self.home / "pane").read_text())
+        return [row["id"].upper() for row in pane["surfaces"]]
+
+    def test_child_moves_to_end_without_stealing_focus(self):
+        self.pane(CHILD, SESSION, PARENT, WORKSPACE)
+        self.dispatch("surface", self.repo, BRIEF, CC_WT_PROVIDER="codex")
+        log = (self.home / "log").read_text()
+        self.assertEqual(self.tabs(), [SESSION.upper(), PARENT, WORKSPACE, CHILD])
+        self.assertIn(f"reorder-surface --surface {CHILD} --index 3 --workspace workspace:4 --focus false", log)
+        self.assertEqual(log.count("reorder-surface "), 1)
+        self.assertEqual(log.count("list-pane-surfaces --workspace workspace:4 --pane pane:5"), 2)
+        self.assertEqual(log.count("new-surface "), 1)
+        self.assertFalse((self.home / "failures").exists())
+
+    def test_keep_viewed_tab_through_creation_move_and_launch(self):
+        self.pane(PARENT, CHILD, SESSION)
+        front = self.home / "front"
+        front.write_text(SESSION)
+        self.dispatch("surface", self.repo, BRIEF, CC_WT_PROVIDER="codex", JUMP="create move ready launch")
+        self.assertEqual(self.tabs(), [PARENT, SESSION.upper(), CHILD])
+        self.assertEqual(front.read_text().strip().lower(), SESSION)
+        log = (self.home / "log").read_text()
+        self.assertEqual(log.count(f"focus-panel --panel {SESSION.upper()} --workspace {WORKSPACE}"), 4)
+        self.assertNotIn("focus-panel --panel " + PARENT, log)
+        self.assertIn("cc-dispatch.sh send " + PARENT, self.args()[-1])
+
+    def test_leave_manual_tab_switch_alone(self):
+        front = self.home / "front"
+        front.write_text(SESSION)
+        self.dispatch("surface", self.repo, BRIEF, CC_WT_PROVIDER="codex", JUMP="manual")
+        self.assertEqual(front.read_text().strip(), PARENT)
+        self.assertNotIn("focus-panel", (self.home / "log").read_text())
+
+    def test_refocus_latest_tab_if_launch_steals_it(self):
+        front = self.home / "front"
+        front.write_text(SESSION)
+        self.dispatch("surface", self.repo, BRIEF, CC_WT_PROVIDER="codex", JUMP="manual launch")
+        self.assertEqual(front.read_text().strip(), PARENT)
+        self.assertNotIn("focus-panel --panel " + SESSION.upper(), (self.home / "log").read_text())
+
+    def test_closed_original_tab_never_gets_focused(self):
+        (self.home / "front").write_text(SESSION)
+        (self.home / "closed").touch()
+        self.dispatch("surface", self.repo, BRIEF, CC_WT_PROVIDER="codex", JUMP="create")
+        self.assertNotIn("focus-panel", (self.home / "log").read_text())
+        self.assertIn("suuid=" + CHILD, self.row(self.repo)[7])
+
+    def test_sequential_children_append_after_existing_tabs(self):
+        self.pane(PARENT, CHILD, SESSION)
+        self.dispatch("surface", self.repo, BRIEF, CC_WT_PROVIDER="codex")
+        self.assertEqual(self.tabs(), [PARENT, SESSION.upper(), CHILD])
+        second = "DDDDDDDD-4444-4444-4444-DDDDDDDDDDDD"
+        self.pane(PARENT, second, *self.tabs()[1:])
+        self.dispatch("wt-claude", "line", BRIEF, "--base", "campaign", "--agent", "codex", CHILD=second)
+        self.assertEqual(self.tabs(), [PARENT, SESSION.upper(), CHILD, second])
+        self.assertNotIn("--after", (self.home / "log").read_text())
+
+    def test_missed_slot_is_rechecked_and_does_not_block_launch(self):
+        self.pane(PARENT, CHILD, SESSION)
+        (self.home / "stuck").touch()
+        self.dispatch("surface", self.repo, BRIEF, CC_WT_PROVIDER="codex")
+        log = (self.home / "log").read_text()
+        self.assertIn(f"reorder-surface --surface {CHILD} --index 2 --workspace workspace:4 --focus false", log)
+        self.assertEqual(log.count("reorder-surface "), 1)
+        self.assertIn("could not place", (self.home / "failures").read_text())
+        self.assertIn("suuid=" + CHILD, self.row(self.repo)[7])
+        self.assertIn("cc-dispatch.sh send " + PARENT, self.args()[-1])
+
+    def test_never_guess_an_index_from_another_pane(self):
+        self.pane(CHILD, PARENT, pane="pane:9")
+        self.dispatch("surface", self.repo, BRIEF, CC_WT_PROVIDER="codex")
+        self.assertNotIn("reorder-surface", (self.home / "log").read_text())
+        self.assertIn("could not place", (self.home / "failures").read_text())
 
     def test_stale_surface_is_not_a_parent(self):
         env = self.filtered_codex({SESSION: dict(cwd=str(self.repo), surfaceId=PARENT,
                                                 workspaceId=WORKSPACE)})
         result = self.dispatch("surface", self.repo, BRIEF, IDENTIFIED=CHILD, **env)
         self.assertIn("NO parent", result.stderr)
+        self.assertNotIn("reorder-surface", (self.home / "log").read_text())
         self.assertNotIn("backchannel:", result.stdout)
         self.assertNotIn("cc-dispatch.sh send", self.args()[-1])
         self.assertNotIn("csuuid=", self.row(self.repo)[7])
