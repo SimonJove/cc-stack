@@ -99,6 +99,84 @@ class Codex(unittest.TestCase):
         self.dispatch("surface", self.repo, BRIEF)
         self.assertIn("workspace-write", self.args())
 
+    def test_neutral_sparse_dispatch_reuses_branch_and_keeps_hooks(self):
+        (self.home / "provider").write_text("codex\n")
+        (self.repo / ".gitignore").write_text("/.claude/worktrees/\n/.worktrees/\n")
+        (self.repo / ".githooks").mkdir()
+        (self.repo / ".githooks/pre-commit").write_text("fixture")
+        (self.repo / "private.txt").write_text("skip")
+        self.call("git", "add", ".gitignore", ".githooks", "private.txt")
+        self.call("git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                  "commit", "-qm", "fixture files")
+        self.call("git", "branch", "issue/line")
+        (self.repo / ".git/info/cc-stack-sparse").write_text("/*\n!private.txt\n")
+        setup = self.home / "prepare"
+        setup.write_text('#!/bin/sh\n[ -f "$1/.githooks/pre-commit" ] && touch "$1/prepared"\n')
+        setup.chmod(0o755)
+        self.dispatch("wt-claude", "line", BRIEF, "--base", "campaign", "--prefix", "issue",
+                      CC_WT_PREPARE=str(setup), CC_WT_COPY="private.txt")
+        wt = self.repo / ".worktrees/line"
+        self.assertTrue((wt / "prepared").exists())
+        self.assertFalse((wt / "private.txt").exists())
+        self.assertTrue((self.repo / "private.txt").exists())
+        self.assertEqual(self.call("git", "ls-files", "-t", "private.txt", cwd=wt).stdout, "S private.txt\n")
+        self.assertEqual(self.call("git", "diff", "--cached", "--name-only", cwd=wt).stdout, "")
+        self.assertEqual(self.call("git", "branch", "--show-current", cwd=wt).stdout, "issue/line\n")
+        self.assertEqual(self.row(wt)[6], "campaign")
+        self.assertIn("provider=codex", self.row(wt)[7])
+
+    def test_legacy_lookup_and_ambiguous_slug(self):
+        self.call("git", "worktree", "add", "--detach", self.wt, "HEAD")
+        (self.repo / ".gitignore").write_text("/.worktrees/\n")
+        lookup = ("zsh", "-fc", 'source "$1"; _gwt_wt_path line', "zsh", STACK / "worktree.zsh")
+        self.assertEqual(self.call(*lookup).stdout.strip(), str(self.wt))
+        self.call("git", "worktree", "add", "--detach", self.repo / ".worktrees/line", "HEAD")
+        self.assertNotEqual(self.call(*lookup, ok=False).returncode, 0)
+        failed = self.dispatch("wt-claude", "line", BRIEF, "--base", "campaign", ok=False)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertFalse((self.home / "args").exists())
+
+    def test_zero_head_registration_is_not_a_live_legacy_line(self):
+        (self.repo / ".gitignore").write_text("/.worktrees/\n")
+        broken = self.repo / ".git/worktrees/broken"
+        broken.mkdir(parents=True)
+        self.wt.mkdir(parents=True)
+        (broken / "gitdir").write_text(str(self.wt / ".git") + "\n")
+        (self.wt / ".git").write_text(f"gitdir: {broken}\n")
+        rows = self.call("git", "worktree", "list", "--porcelain").stdout
+        self.assertIn(f"worktree {self.wt}\nHEAD " + "0" * 40, rows)
+        self.dispatch("wt-claude", "line", BRIEF, "--base", "campaign", "--agent", "codex")
+        self.assertEqual(self.row(self.repo / ".worktrees/line")[6], "campaign")
+        self.assertTrue((self.wt / ".git").exists())
+
+    def test_failed_preparation_stops_before_opening_a_tab(self):
+        setup = self.home / "prepare"
+        setup.write_text('#!/bin/sh\nexit 23\n')
+        setup.chmod(0o755)
+        r = self.dispatch("wt-claude", "line", BRIEF, "--base", "campaign", "--agent", "codex",
+                          CC_WT_PREPARE=str(setup), ok=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertTrue((self.wt / ".git").exists())
+        self.assertNotIn("new-surface", (self.home / "log").read_text())
+        self.assertFalse((self.home / "args").exists())
+
+    def test_sparse_surface_does_not_reseed_after_profile_removal(self):
+        profile = self.repo / ".git/info/cc-stack-sparse"
+        profile.write_text("/*\n!private.txt\n")
+        (self.repo / "private.txt").write_text("must stay in the primary")
+        self.call("bash", STACK / "cc-worktree.sh", "add", self.repo, self.wt, "feat/line", "campaign")
+        profile.unlink()
+        self.dispatch("surface", self.wt, BRIEF, CC_WT_PROVIDER="codex", CC_WT_COPY="private.txt")
+        self.assertIn("workspace-write", self.args())
+        self.assertFalse((self.wt / "private.txt").exists())
+
+    def test_empty_sparse_profile_fails_before_checkout(self):
+        (self.repo / ".git/info/cc-stack-sparse").touch()
+        r = self.dispatch("wt-claude", "line", BRIEF, "--base", "campaign", "--agent", "codex", ok=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(self.wt.exists())
+        self.assertFalse((self.home / "args").exists())
+
     def test_explicit_campaign_dispatch(self):
         (self.home / "provider").write_text("agy\n")
         self.dispatch("wt-claude", "line", BRIEF, "--base", "campaign", "--agent", "codex",

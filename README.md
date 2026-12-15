@@ -298,7 +298,9 @@ gwt-help                       # command cheatsheet
 gwt-test                       # run the smoke test (self-check for regressions after editing cc-stack)
 ```
 
-- Worktree dir: `<project>/.claude/worktrees/<name>` when the project has `.claude`, otherwise `<project>/.worktrees/<name>` (the base dir is auto-added to `.gitignore`); branch is `feat/<name>`.
+- An exact `/.worktrees/` line in the primary checkout's `.gitignore` selects `.worktrees/<name>` for all providers. Other projects keep the existing choice of `.claude/worktrees` when `.claude` exists and `.worktrees` otherwise. Keep the old ignore entry until the last old checkout is gone. Lookup follows Git registrations and refuses ambiguous names.
+- For a local sparse checkout, put non-cone Git patterns in the primary checkout's `.git/info/cc-stack-sparse`. Use `/*` on the first line and exclusion patterns on the following lines. Keep shared hooks and project rules included. Use the dispatcher or `gwt-new` and `gwt-adopt` so Git applies the patterns before populating files. This profile disables automatic file copying and corpus seeding. It leaves existing checkouts in place.
+- Set `CC_WT_PREPARE` to an absolute executable path for local setup. It receives the new worktree directory as its only argument. A failure stops launch before a tab opens.
 
 ---
 

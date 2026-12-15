@@ -15,8 +15,10 @@ sub-task, use cc-stack's explicit dispatcher:
   dispatch from inside a sibling's worktree. Check the echoed target names the parent you meant.
 - Do not dispatch a top-level task directly from `main`/`master`; use a campaign branch, asking the
   user for its name when needed.
-- Before the first dispatch in a repo, make sure `/.claude/worktrees/` is in its root `.gitignore`
-  — worktree contents must not pollute git status.
+- Use the primary checkout's root `.gitignore` to select the worktree layout. An exact
+  `/.worktrees/` entry selects that directory for every provider. Otherwise a project with
+  `.claude` uses `/.claude/worktrees/`. Keep both ignored during a transition. Use the
+  dispatcher for sparse checkouts and verify the reported path and merge target.
 - When the user wants Codex children, append `--agent codex` on **each** dispatch, including
   nested tasks. Otherwise honor the configured provider. `--agent claude` and `--agent agy` select
   the other runners for a single task. Do not change the global default for a single campaign.

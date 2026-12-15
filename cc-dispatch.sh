@@ -797,18 +797,20 @@ command -v cmux >/dev/null 2>&1 && cmux ping >/dev/null 2>&1 || {
 # ── Resolve main repo root + worktree dir (works from the main repo or from any worktree) ──
 g="$(git rev-parse --git-common-dir 2>/dev/null)" || { echo "✗ not inside a git repo" >&2; exit 1; }
 g="$(cd "$g" && pwd -P)"; root="$(dirname "$g")"
-if [ -d "$root/.claude" ]; then rel=".claude/worktrees"; else rel=".worktrees"; fi
-wtbase="$root/$rel"; mkdir -p "$wtbase"
+wtbase="$(bash "$CC_SELF/cc-worktree.sh" dir "$root")" || exit 1
+rel="${wtbase#"$root/"}"
+candidate="$(bash "$CC_SELF/cc-worktree.sh" resolve "$root" "$name")" || exit 1
+if [ "$candidate" != "$wtbase/$name" ]; then
+  echo "Worktree already registered at $candidate" >&2
+  exit 1
+fi
+mkdir -p "$wtbase" || exit 1
 gi="$root/.gitignore"
 grep -qxF "/$rel/" "$gi" 2>/dev/null || { printf '/%s/\n' "$rel" >> "$gi"; echo "  ↳ .gitignore now ignores /$rel/"; }
 wtpath="$wtbase/$name"; branch="$prefix/$name"
 
 # ── Build/reuse the worktree ──
-if git -C "$root" show-ref --verify --quiet "refs/heads/$branch"; then
-  git -C "$root" worktree add "$wtpath" "$branch" || exit 1
-else
-  git -C "$root" worktree add "$wtpath" -b "$branch" "$base" || exit 1
-fi
+bash "$CC_SELF/cc-worktree.sh" add "$root" "$wtpath" "$branch" "$base" || exit 1
 echo "✔ worktree : $wtpath"
 echo "✔ branch   : $branch"
 # 4th arg = the explicit base: when --base names a branch it IS the recorded merge target (the
@@ -881,7 +883,7 @@ fi
 # when $abspath is a main checkout the naive form names the CALLER's repo and this loop then
 # copies the caller's .env into a foreign checkout.
 root="$(_cc_gitroot "$abspath")" || root=""
-if [ -n "$root" ] && [ "$root" != "$abspath" ]; then
+if [ -n "$root" ] && [ "$root" != "$abspath" ] && bash "$CC_SELF/cc-worktree.sh" can-seed "$root" "$abspath"; then
   for f in ${CC_WT_COPY:-.env .env.local .claude/settings.local.json AGENTS.md .agents}; do
     [ -f "$root/$f" ] || [ -d "$root/$f" ] || continue
     [ -e "$abspath/$f" ] && continue                 # don't overwrite if it already exists

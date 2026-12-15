@@ -2,6 +2,11 @@
 
 ## Dispatching (main session)
 
+When the root `.gitignore` lists `/.worktrees/` or the repository has a local
+`.git/info/cc-stack-sparse` profile, use `~/.config/cc-stack/cc-dispatch.sh wt-claude <name> "<prompt>" --base <base>`.
+The dispatcher prepares the checkout before launching the configured provider. The raw Git
+example below is for legacy projects only.
+
 When I ask to "open/create/start a worktree", "spin off a sub-task", "do X in parallel", or "start another claude to work on Y", run it in Bash — never the native EnterWorktree tool (it moves THIS session into the worktree: no new tab, main session occupied, not the parallel sub-task I want; this rule overrides the superpowers using-git-worktrees skill). EnterWorktree is only for when I explicitly say "isolate yourself in a worktree" / "move the current session into a worktree".
 
 ```bash
@@ -14,7 +19,7 @@ The PostToolUse hook in `~/.config/cc-stack` opens a new tab in the current cmux
 
 - Project has the `worktree-subtask` skill / `.claude/worktree-context.md` → dispatch with `gwt-claude <slug> "<prompt>" --base <base>`. `--base` defaults to `HEAD`, i.e. the cwd fallback — only an explicitly named branch counts as intent, so always name one. The bare form above is the fallback for projects without the skill.
 - Never dispatch while the primary checkout sits on the trunk (`main`/`master`): create a campaign branch first (confirm the name with me), make it every top-level child's base and merge target, and name it on every dispatch — never rely on standing on the right branch. Dispatching off the trunk drips merges onto it one at a time, and a trunk branch-guard hook can block the parent session for the rest of the campaign.
-- If `/.claude/worktrees/` isn't ignored yet, add it to the project root `.gitignore` first (worktree contents must not pollute git status).
+- Keep the selected worktree directory ignored. Preserve both ignore entries while old worktrees exist.
 - cmux-only; over remote SSH everything is an automatic no-op.
 - Monitor sub-tasks from any shell (Claude's non-interactive Bash included) via `bash ~/.config/cc-stack/cc-board.sh` (`--all` for every repo; humans keep using `gwt-status`).
 - **Closing tabs**: close a tab ONLY through `~/.config/cc-stack/cc-dispatch.sh close <worktree-dir>` (or `gwt-rm <name> --close`) — it resolves the dir to the surface UUID recorded at tab-open (sub-task board first, opened-tabs ledger second). A live sub-task tab is closable only by its own dispatching parent, or by any automated caller once `gwt-done` marked it ready; a tab this session opened itself is yours to close; parent / primary-checkout tabs are the human's in the cmux UI. NEVER hardcode a surface short id or bare index into `cmux close-surface` / `cmux close-window`: short refs drift, a bare number is an INDEX, a positional target is silently ignored — cmux then closes YOUR OWN tab (how a parent session killed itself on 2026-08-16).

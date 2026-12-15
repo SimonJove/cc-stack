@@ -1,7 +1,7 @@
 # cc-stack · git worktree workflow (zsh functions, must be sourced)
 # Conventions:
-#   worktree dir   prefer <project>/.claude/worktrees/<name> (when the project has .claude),
-#                  otherwise <project>/.worktrees/<name>
+#   worktree dir   /.worktrees/ in .gitignore opts into the shared directory.
+#                  Other projects retain their original layout.
 #   the chosen base dir is auto-added to the project .gitignore
 #   branch         <prefix>/<name> (default prefix: feat)
 #   files or dirs auto-copied into a new worktree (gitignored but needed; space-separated relative paths, no
@@ -27,10 +27,10 @@ _gwt_root() {
 }
 _gwt_repo() { basename "$(_gwt_root)" }
 
-# worktree base dir: prefer .claude/worktrees, otherwise .worktrees
+# Resolve from the primary even when a command runs inside a linked checkout.
 _gwt_dir() {
   local root; root="$(_gwt_root)" || return 1
-  if [[ -d "$root/.claude" ]]; then echo "$root/.claude/worktrees"; else echo "$root/.worktrees"; fi
+  bash "$_gwt_src_dir/cc-worktree.sh" dir "$root"
 }
 _gwt_wt_path() {   # <name> → echoes <worktrees-dir>/<name>; FAIL-CLOSED when helpers or dir are unavailable.
                    # Real incident 2026-08-16: in a partially-loaded shell _gwt_dir was missing, gwt-rm
@@ -47,7 +47,8 @@ _gwt_wt_path() {   # <name> → echoes <worktrees-dir>/<name>; FAIL-CLOSED when 
   fi
   d="$(_gwt_dir 2>/dev/null)" || { echo "✗ not inside a git repo" >&2; return 1; }
   [[ -n "$d" ]] || { echo "✗ worktrees dir unresolvable (helper returned empty)" >&2; return 1; }
-  echo "$d/$1"
+  local root; root="$(_gwt_root)" || return 1
+  bash "$_gwt_src_dir/cc-worktree.sh" resolve "$root" "$1"
 }
 
 # Ensure a path is ignored by the project .gitignore (idempotent)
@@ -66,11 +67,8 @@ _gwt_bootstrap_wt() {
   local wtdir="${wtpath:h}" rel="${wtdir#$root/}"                 # .claude/worktrees or .worktrees
   _gwt_ensure_ignore "$root" "/$rel/"
   mkdir -p "$wtdir"
-  if git -C "$root" show-ref --verify --quiet "refs/heads/$branch"; then
-    git -C "$root" worktree add "$wtpath" "$branch" || return 1
-  else
-    git -C "$root" worktree add "$wtpath" -b "$branch" "$base" || return 1
-  fi
+  bash "$_gwt_src_dir/cc-worktree.sh" add "$root" "$wtpath" "$branch" "$base" || return 1
+  bash "$_gwt_src_dir/cc-worktree.sh" can-seed "$root" "$wtpath" || return 0
   local f
   for f in ${(s: :)CC_WT_COPY}; do
     if [[ -f "$root/$f" || -d "$root/$f" ]]; then
