@@ -104,6 +104,13 @@ The Claude Code hook for `git worktree add` does not run in Codex.
   `--sandbox workspace-write --ask-for-approval on-request`. Set `CC_WT_PERMISSION_MODE=plan`
   for a read-only investigation. Other modes keep the workspace sandbox. Approve any directory
   trust prompt in the child tab. The dispatcher leaves Codex trust settings unchanged.
+- **Named permission profiles.** To preserve project sandbox rules for both new and reopened
+  tabs, put one profile name such as `project-edit` in the primary checkout's local
+  `.git/info/cc-stack-codex-permissions`. Define that profile and its read-only companion
+  `project-edit-plan` in `.codex/config.toml`. The dispatcher selects the profile with
+  `-c default_permissions=...` and keeps on-request approvals. Prepare matching project
+  config in each worktree before launch. Missing or different config blocks the launch.
+  Repositories without the marker keep the default sandbox flags.
 - **Tab order and focus.** Each child opens at the far right of its direct parent's pane,
   after all existing tabs. Nested tasks follow the same rule. If cmux selects the new tab
   during creation, placement or startup, the dispatcher restores the tab you were viewing.

@@ -801,12 +801,30 @@ _cc_check_provider(){
   [ "$1" != codex ] || command -v codex >/dev/null 2>&1 || {
     echo "✗ Codex CLI unavailable on PATH" >&2; return 1; }
 }
-_cc_codex_cmd(){ # permission mode, validated model, optional thread uuid
-  local sandbox=workspace-write model="$2"
-  [ "$1" = plan ] && sandbox=read-only
+_cc_codex_cmd(){ # permission mode, model, optional thread uuid, target checkout
+  local flags="--sandbox workspace-write" model="$2" common marker name
+  [ "$1" = plan ] && flags="--sandbox read-only"
+  # Explicit --sandbox overrides named profiles, including their deny rules.
+  # Only the repository's local Git metadata can opt into this contract.
+  common="$(_cc_gitcommon "$4")" || common=""
+  marker="$common/info/cc-stack-codex-permissions"
+  if [ -n "$common" ] && { [ -e "$marker" ] || [ -L "$marker" ]; }; then
+    if [[ ! -f "$marker" || -L "$marker" ]] || ! name="$(cat "$marker")" ||
+       ! [[ "$name" =~ ^[A-Za-z][A-Za-z0-9_-]*$ ]]; then
+      echo "Invalid Codex permissions marker at $marker" >&2
+      return 1
+    fi
+    if [[ ! -f "$4/.codex/config.toml" ]] ||
+       ! cmp -s "$common/../.codex/config.toml" "$4/.codex/config.toml"; then
+      echo "Prepare matching Codex permissions in $4/.codex/config.toml before launch" >&2
+      return 1
+    fi
+    [ "$1" = plan ] && name="$name-plan"
+    flags="-c default_permissions=$name"
+  fi
   case "$model" in -*|*[!A-Za-z0-9._-]*) model="" ;; esac
-  printf 'cmux codex-teams%s --sandbox %s --ask-for-approval on-request%s' \
-    "${3:+ resume $3}" "$sandbox" "${model:+ --model $model}"
+  printf 'cmux codex-teams%s %s --ask-for-approval on-request%s' \
+    "${3:+ resume $3}" "$flags" "${model:+ --model $model}"
 }
 _cc_caller(){ # Stable caller surface and workspace, recovered as a pair.
   local id="${CC_CALLER_SURFACE_UUID:-${CMUX_SURFACE_ID:-}}"
@@ -946,6 +964,9 @@ ok=""; for _ in 1 2 3 4 5 6; do cmux ping >/dev/null 2>&1 && { ok=1; break; }; s
 # mode: a marker left by the pre-crash dispatch is exactly what must not eat the reopen.
 if [ -z "$rsmode" ] && "$CC_SELF/cc-state" task-opened-recently "$abspath" 120; then
   exit 0
+fi
+if [ "$agent" = codex ] && [ -z "$rsmode" ]; then
+  codex_launch="$(_cc_codex_cmd "${CC_WT_PERMISSION_MODE:-auto}" "${CC_WT_MODEL:-}" "" "$abspath")" || exit 1
 fi
 
 # Copy gitignored-but-needed files (.env etc.) so hook-path sub-tasks also get their environment (matches gwt-new/gwt-claude)
@@ -1170,7 +1191,7 @@ else
 prov_rec="anthropic"
 if [ "$agent" = codex ]; then
   prov_rec=codex
-  launch="$(_cc_codex_cmd "$pm" "$mdl" "")"
+  launch="$codex_launch"
 elif [ "$agent" = agy ]; then
   prov_rec="agy"
   launch="agy $(_cc_agy_pm_flags "$pm")$mflag"
@@ -1983,7 +2004,7 @@ while IFS="$US" read -r c r_dir r_br r_ref r_task r_largs; do
   fi
   # (c) Reopen in the recorded runner. Codex and Claude open idle when no session is known.
   if [ "$_p" = codex ]; then
-    lcmd="$(_cc_codex_cmd "$_pm" "$_m" "$_u")"
+    lcmd="$(_cc_codex_cmd "$_pm" "$_m" "$_u" "$c")" || exit 1
     act=reopen
     [ -n "$_u" ] || act=reopen-idle
   elif [ "$_p" = "agy" ]; then

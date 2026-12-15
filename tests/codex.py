@@ -567,6 +567,45 @@ fi
         self.dispatch("resume", "--all")
         self.assertEqual(self.args()[:2], ["resume", SESSION])
 
+    def use_project_permissions(self, name="example"):
+        (self.repo / ".git/info/cc-stack-codex-permissions").write_text(name + "\n")
+        (self.repo / ".codex").mkdir()
+        (self.repo / ".codex/config.toml").write_text(
+            'default_permissions = "example"\n[permissions.example]\nextends = ":workspace"\n'
+            '[permissions.example-plan]\nextends = ":read-only"\n')
+
+    def test_profile_used_in_linked_checkout_and_on_reopen(self):
+        self.use_project_permissions()
+        self.call("git", "worktree", "add", "--detach", self.wt, "HEAD")
+        (self.wt / ".codex").mkdir()
+        (self.wt / ".codex/config.toml").symlink_to(self.repo / ".codex/config.toml")
+        self.dispatch("surface", self.wt, BRIEF, CC_WT_PROVIDER="codex")
+        options = ["-c", "default_permissions=example", "--ask-for-approval", "on-request"]
+        self.assertEqual(self.args()[:-2], options)
+        self.dispatch("resume", "--all")
+        self.assertEqual(self.args(), options)
+
+    def test_plan_and_resume_preserve_named_read_only_profile(self):
+        self.use_project_permissions()
+        self.dispatch("surface", self.repo, BRIEF, CC_WT_PROVIDER="codex", CC_WT_PERMISSION_MODE="plan")
+        options = ["-c", "default_permissions=example-plan", "--ask-for-approval", "on-request"]
+        self.assertEqual(self.args()[:-2], options)
+        self.call(STACK / "cc-state", "task-set-launch", self.repo, "surface:7",
+                  f"uuid={SESSION}:provider=codex:pm=plan:csuuid={PARENT}:suuid={CHILD}")
+        self.dispatch("resume", "--all")
+        self.assertEqual(self.args(), ["resume", SESSION, *options])
+
+    def test_profile_refuses_unprepared_worktree_and_invalid_input(self):
+        self.use_project_permissions()
+        self.call("git", "worktree", "add", "--detach", self.wt, "HEAD")
+        for name in ["example", ":danger-full-access", "abc --yolo", "abc\nextra", ""]:
+            (self.repo / ".git/info/cc-stack-codex-permissions").write_text(name + "\n")
+            result = self.dispatch("surface", self.wt if name == "example" else self.repo,
+                                   BRIEF, CC_WT_PROVIDER="codex", ok=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("permissions", result.stderr)
+        self.assertNotIn("new-surface", (self.home / "log").read_text())
+
     def test_resume_exact_thread(self):
         self.seed()
         self.dispatch("resume", "--all")
