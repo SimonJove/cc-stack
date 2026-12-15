@@ -10,6 +10,7 @@ STACK = Path(__file__).resolve().parents[1]
 PARENT = "AAAAAAAA-1111-1111-1111-AAAAAAAAAAAA"
 CHILD = "BBBBBBBB-2222-2222-2222-BBBBBBBBBBBB"
 SESSION = "cccccccc-3333-3333-3333-cccccccccccc"
+WORKSPACE = "EEEEEEEE-4444-4444-4444-EEEEEEEEEEEE"
 BRIEF = "Read the docs\nKeep $(echo literal) and 'quotes' intact"
 
 CMUX = r"""#!/bin/bash
@@ -17,7 +18,9 @@ echo "$*" >> "$HOME/log"
 case "$1" in
   ping|restore-session|move-surface|notify) exit 0 ;;
   identify)
-    if [[ "$CMUX_WORKSPACE_ID" == "workspace:4" && "$CMUX_SURFACE_ID" == "$PARENT" ]]; then
+    if [[ "$CMUX_WORKSPACE_ID" == "$WORKSPACE" && "$CMUX_SURFACE_ID" == "$PARENT" && "$3" == "$PARENT" ]]; then
+      echo "{\"caller\":{\"workspace_id\":\"$WORKSPACE\",\"surface_id\":\"${IDENTIFIED:-$PARENT}\",\"surface_type\":\"terminal\",\"workspace_ref\":\"workspace:4\",\"surface_ref\":\"surface:7\",\"pane_ref\":\"pane:5\"}}"
+    elif [[ "$CMUX_WORKSPACE_ID" == "workspace:4" && "$CMUX_SURFACE_ID" == "$PARENT" ]]; then
       echo '{"caller":{"workspace_ref":"workspace:4","surface_ref":"surface:7","pane_ref":"pane:5"}}'
     else echo '{"caller":null}'; fi ;;
   new-surface) echo "OK surface:8 ($CHILD) pane:5 (p) workspace:4 (w)" ;;
@@ -60,7 +63,7 @@ class Codex(unittest.TestCase):
                         CC_CMUX_SESSIONS=str(h / "claude.json"), CC_CMUX_CODEX_SESSIONS=str(self.store),
                         CC_WT_SHARE="", CC_RESUME_SETTLE="0", CC_SEND_VERIFY_SEC="0.01",
                         CMUX_WORKSPACE_ID="workspace:4", CMUX_SURFACE_ID=PARENT,
-                        CHILD=CHILD, PARENT=PARENT, LC_ALL="en_US.UTF-8")
+                        CHILD=CHILD, PARENT=PARENT, WORKSPACE=WORKSPACE, LC_ALL="en_US.UTF-8")
         for name, script in (("cmux", CMUX), ("codex", "#!/bin/sh\nexit 99\n"),
                              ("sleep", "#!/bin/sh\nexit 0\n")):
             f = h / "bin" / name
@@ -266,6 +269,109 @@ esac
         self.assertNotIn("surface:9", listing.stdout)
         self.assertIn(CHILD, listing.stdout)
         self.assertIn("(self)", listing.stdout)
+
+    def filtered_codex(self, sessions):
+        # A shared Codex server has no terminal identity in the process tree.
+        ps = self.home / "bin/ps"
+        ps.write_text("#!/bin/sh\nexit 1\n")
+        ps.chmod(0o755)
+        self.store.write_text(json.dumps({"sessions": sessions}))
+        return dict(CMUX_SURFACE_ID="", CMUX_WORKSPACE_ID="", CODEX_THREAD_ID=SESSION,
+                    CC_WT_PROVIDER="codex")
+
+    def test_thread_identifies_parent_without_cmux_environment(self):
+        env = self.filtered_codex({
+            SESSION: dict(cwd=str(self.repo), surfaceId=PARENT, workspaceId=WORKSPACE),
+            CHILD: dict(cwd=str(self.repo), surfaceId=CHILD, workspaceId=WORKSPACE, updatedAt=2000000000),
+        })
+        result = self.dispatch("wt-claude", "line", BRIEF, "--base", "campaign", **env)
+        self.assertIn("backchannel:", result.stdout)
+        self.assertIn("cc-dispatch.sh send " + PARENT, self.args()[-1])
+        self.assertEqual(self.row(self.wt)[4], "surface:7")
+        self.assertIn("csuuid=" + PARENT, self.row(self.wt)[7])
+        log = (self.home / "log").read_text()
+        self.assertIn("identify --surface " + PARENT + " --id-format both", log)
+        self.assertIn("--workspace workspace:4 --pane pane:5", log)
+        self.assertNotIn("NO parent", result.stderr)
+
+    def test_stale_surface_is_not_a_parent(self):
+        env = self.filtered_codex({SESSION: dict(cwd=str(self.repo), surfaceId=PARENT,
+                                                workspaceId=WORKSPACE)})
+        result = self.dispatch("surface", self.repo, BRIEF, IDENTIFIED=CHILD, **env)
+        self.assertIn("NO parent", result.stderr)
+        self.assertNotIn("backchannel:", result.stdout)
+        self.assertNotIn("cc-dispatch.sh send", self.args()[-1])
+        self.assertNotIn("csuuid=", self.row(self.repo)[7])
+
+    def test_no_thread_guess_from_directory_or_duplicate_records(self):
+        row = dict(cwd=str(self.repo), surfaceId=PARENT, workspaceId=WORKSPACE)
+        for rows in ({CHILD: row}, {SESSION: dict(row, cwd=str(self.home))},
+                     {SESSION: row, CHILD: dict(row, sessionId=SESSION, surfaceId=CHILD)},
+                     {SESSION: row, CHILD: row}, {SESSION: dict(row, workspaceId="bad")},
+                     {SESSION: dict(row, hookEventName="SessionEnd")}):
+            with self.subTest(rows=rows):
+                env = self.filtered_codex(rows)
+                r = self.call("python3", STACK / "cc-codex.py", "caller", **env)
+                self.assertEqual(r.stdout, "")
+
+    def delegated_env(self, role="wt-dispatcher"):
+        env = self.filtered_codex({
+            CHILD: dict(cwd=str(self.repo), surfaceId=PARENT, workspaceId=WORKSPACE),
+        })
+        (self.home / "bin/codex").write_text("""#!/usr/bin/env python3
+import json, os, sys
+assert sys.argv[1:] == ["app-server", "--stdio"]
+for line in sys.stdin:
+    request = json.loads(line)
+    if request["method"] == "initialize":
+        print(json.dumps({"id": request["id"], "result": {}}), flush=True)
+    elif request["method"] == "thread/read":
+        key = os.environ["CODEX_THREAD_ID"]
+        assert request["params"] == {"threadId": key, "includeTurns": False}
+        thread = dict(id=key, cwd=os.getcwd(), parentThreadId=os.environ["DELEGATOR"],
+                      agentRole=os.environ["ROLE"])
+        print(json.dumps({"id": request["id"], "result": {"thread": thread}}), flush=True)
+    else:
+        assert request["method"] == "initialized"
+""")
+        return dict(env, ROLE=role, DELEGATOR=CHILD)
+
+    def test_delegated_dispatch_resolves_the_original_terminal(self):
+        env = self.delegated_env()
+        result = self.dispatch("wt-claude", "line", BRIEF, "--base", "campaign", **env)
+        self.assertIn("backchannel:", result.stdout)
+        self.assertIn("cc-dispatch.sh send " + PARENT, self.args()[-1])
+        self.assertIn("csuuid=" + PARENT, self.row(self.wt)[7])
+        # A brief composer cannot inherit the parent's tab management privileges.
+        self.assertEqual(self.call("python3", STACK / "cc-codex.py", "caller", **env).stdout, "")
+
+    def test_unrelated_subagent_cannot_claim_the_parent(self):
+        env = self.delegated_env("code-reviewer")
+        self.assertEqual(self.call("python3", STACK / "cc-codex.py", "caller", "--dispatch", **env).stdout, "")
+
+    def test_bind_parent_only_fills_empty_matching_live_records(self):
+        self.seed(False)
+        state = STACK / "cc-state"
+        launch = "uuid=" + SESSION + ":provider=codex:pm=plan:suuid=" + CHILD + ":model=lab:x"
+        self.call(state, "task-set-launch", self.repo, "", launch)
+        self.call(state, "tab-add", CHILD, "", self.repo, SESSION)
+        self.call(state, "task-set-state", self.repo, "working")
+        status = self.call(state, "dump", "status").stdout
+        args = ("task-bind-parent", "surface:7", PARENT, self.repo, CHILD, SESSION)
+        before = self.row(self.repo)
+        tab = self.call(state, "tab-list", "--all").stdout
+        for bad in (args[:-1] + (CHILD,), args + (self.home, WORKSPACE, SESSION), args[:2] + (CHILD,) + args[3:]):
+            self.assertNotEqual(self.call(state, *bad, ok=False).returncode, 0)
+            self.assertEqual(self.row(self.repo), before)
+            self.assertEqual(self.call(state, "tab-list", "--all").stdout, tab)
+        self.call(state, *args)
+        before[4] = "surface:7"
+        before[7] = launch.replace(":suuid=", ":csuuid=" + PARENT + ":suuid=")
+        self.assertEqual(self.row(self.repo), before)
+        self.assertEqual(self.call(state, "tab-list", "--all").stdout, tab.replace("\t-\t", "\t"+PARENT+"\t"))
+        self.assertEqual(self.call(state, "dump", "status").stdout, status)
+        self.assertNotEqual(self.call(state, *args, ok=False).returncode, 0)
+        self.assertEqual(self.row(self.repo), before)
 
     def test_missing_cli_stops_before_worktree(self):
         (self.home / "bin/codex").unlink()

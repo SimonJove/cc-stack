@@ -746,12 +746,20 @@ _cc_codex_cmd(){ # permission mode, validated model, optional thread uuid
   printf 'cmux codex-teams%s --sandbox %s --ask-for-approval on-request%s' \
     "${3:+ resume $3}" "$sandbox" "${model:+ --model $model}"
 }
-_cc_caller_uuid(){
+_cc_caller(){ # Stable caller surface and workspace, recovered as a pair.
   local id="${CC_CALLER_SURFACE_UUID:-${CMUX_SURFACE_ID:-}}"
+  local ws="${CMUX_WORKSPACE_ID:-}"
+  if [ -z "$id" ] && [ -n "${CODEX_THREAD_ID:-}" ]; then
+    # A shared server's process environment can belong to a different terminal.
+    python3 "$CC_SELF/cc-codex.py" caller "$@"
+    return
+  fi
   [ -n "$id" ] || id="$(_cc_agent_env CMUX_SURFACE_ID)"
-  case "$id" in *[!0-9A-Fa-f-]*) return ;; esac
-  printf '%s' "$id"
+  case "$id" in ''|*[!0-9A-Fa-f-]*) return ;; esac
+  [ -n "$ws" ] || [ "${1:-}" != --dispatch ] || ws="$(_cc_agent_env CMUX_WORKSPACE_ID)"
+  printf '%s\t%s' "$id" "$ws"
 }
+_cc_caller_uuid(){ _cc_caller | cut -f1; }
 
 case "${1:-}" in
 
@@ -919,13 +927,13 @@ fi
 # on the opened-tabs ledger row alike. The short
 # caller_surface ref below stays what it always was: a backchannel address, not an identity.
 # CC_CALLER_SURFACE_UUID overrides it (tests; a caller that knows better).
-csuuid="$(_cc_caller_uuid)"
+IFS=$'\t' read -r csuuid _cws <<< "$(_cc_caller --dispatch)"
 [ -n "$csuuid" ] || echo "⚠ no \$CMUX_SURFACE_ID and none recoverable from the calling agent: this dispatch records NO parent, so cc-dispatch.sh close will refuse this tab until gwt-done marks it ready" >&2
 # Recover both from the same caller. Pin the query even in a background tab.
-_cws="${CMUX_WORKSPACE_ID:-}"
-[ -n "$_cws" ] || _cws="$(_cc_agent_env CMUX_WORKSPACE_ID)"
 if [ -n "$csuuid" ]; then
   ident="$(CMUX_SURFACE_ID="$csuuid" CMUX_WORKSPACE_ID="$_cws" cmux identify --surface "$csuuid" 2>/dev/null)"
+elif [ -n "${CODEX_THREAD_ID:-}" ]; then
+  ident=""
 else
   ident="$(cmux identify 2>/dev/null)"
 fi

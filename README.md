@@ -107,6 +107,15 @@ The Claude Code hook for `git worktree add` does not run in Codex.
 - **Reporting.** The brief includes the parent surface UUID for `cc-dispatch.sh send` and the
   path to `gwt-done`. If the sandbox blocks cmux or shared Git metadata, request approval for
   that command. The board labels Codex tasks and uses cmux hook records for their activity.
+  When Codex omits the cmux environment, the dispatcher looks up the exact `CODEX_THREAD_ID`
+  in the current directory and checks the live surface and workspace UUIDs with cmux.
+  A delegated `wt-dispatcher` without a terminal can use its direct parent's thread for
+  dispatch only. This uses a bounded, metadata-only Codex lookup. Run
+  dispatch from the parent session's working directory. If the parent cannot be verified,
+  monitor the child's report files. Do not dispatch the same task again.
+  For already running tasks, `cc-state task-bind-parent` can fill empty task and tab owners
+  together after verification of the original dispatch and live identities. It refuses
+  conflicting or stale launch records. Updating the records does not notify a running child.
 - **Recovery.** The launcher records the Codex thread ID when available. `gwt-resume` checks the
   recorded thread or an unambiguous match for the worktree and surface UUID in
   `~/.cmuxterm/codex-hook-sessions.json`. Missing or ambiguous matches open an idle Codex tab

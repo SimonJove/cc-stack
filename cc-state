@@ -57,6 +57,7 @@ Intentional deviations from today's byte stream, both gate-ruled (spec §3.5 #7/
     branch field, corrupting the row; _git_branch returns a clean '?'.
 """
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -812,6 +813,51 @@ def cmd_task_set_launch(args):
     rewrite("tasks", fn)
     return 0
 
+def _bind_parent(conn, ref, owner, path, surface, session):
+    """Compare both launch records before filling their missing parent in place."""
+    directory = _enc(canon(path))
+    tasks = conn.execute("SELECT seq, caller_ref, launch_args FROM tasks WHERE dir=?",
+                         (directory,)).fetchall()
+    tabs = conn.execute("SELECT seq, owner, dir, session FROM tabs WHERE suuid=?",
+                        (_enc(surface),)).fetchall()
+    if len(tasks) != 1 or len(tabs) != 1 or owner == surface:
+        raise ValueError("missing, ambiguous or self-referential launch")
+    task, caller, launch = tasks[0]
+    tab, previous, saved_dir, saved_session = tabs[0]
+    if caller or previous not in (b"-", b"") or saved_dir != directory or saved_session != _enc(session):
+        raise ValueError("owner already set or original tab changed")
+    raw = _dec(launch or b"")
+    head = raw.split("model=", 1)[0]
+    if ("csuuid=" in head or head.count(":suuid=") != 1 or
+            _largs_seg(raw, "provider") != "codex" or _largs_seg(raw, "uuid") != session or
+            _largs_seg(raw, "suuid").upper() != surface):
+        raise ValueError("original Codex task changed")
+    updated = raw.replace(":suuid=", ":csuuid=" + owner + ":suuid=", 1)
+    if len(updated) > 200:
+        raise ValueError("launch arguments would be truncated")
+    conn.execute("UPDATE tasks SET caller_ref=?, launch_args=? WHERE seq=?",
+                 (_enc(ref), _enc(updated), task))
+    conn.execute("UPDATE tabs SET owner=? WHERE seq=?", (_enc(owner), tab))
+
+def cmd_task_bind_parent(args):
+    """Repair verified orphan launches together. The caller verifies live cmux identities."""
+    uid = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+    if (len(args) < 5 or (len(args) - 2) % 3 or not re.fullmatch(r"surface:[0-9]+", args[0])
+            or not all(uid.fullmatch(v) for v in args[1:2] + args[3::3] + args[4::3])):
+        return _usage("task-bind-parent <caller-ref> <owner-uuid> <dir> <child-uuid> <thread-id> [...]")
+    conn = _connect(False)
+    if conn is None:
+        return 1
+    try:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for path, surface, session in zip(args[2::3], args[3::3], args[4::3]):
+                _bind_parent(conn, args[0], args[1].upper(), path, surface.upper(), session)
+    except (ValueError, sqlite3.Error) as exc:
+        print("cc-state: parent binding refused: " + str(exc), file=sys.stderr)
+        return 1
+    return 0
+
 def cmd_task_get(args):
     """The newest row whose dir field matches <dir> under the file-header rule.
     rc 1 + no output when absent."""
@@ -1462,6 +1508,7 @@ def cmd_exists(args):
 VERBS = {
     "dump": cmd_dump, "load": cmd_load, "exists": cmd_exists,
     "task-add": cmd_task_add, "task-set-launch": cmd_task_set_launch,
+    "task-bind-parent": cmd_task_bind_parent,
     "task-get": cmd_task_get, "task-list": cmd_task_list,
     "task-set-state": cmd_task_set_state, "task-clear-state": cmd_task_clear_state,
     "task-set-ref": cmd_task_set_ref,

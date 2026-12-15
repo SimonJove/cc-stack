@@ -2,7 +2,9 @@
 import json
 import os
 import re
+import subprocess
 import sys
+from threading import Timer
 
 UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 
@@ -49,6 +51,77 @@ def match(rows, cwd, surface, thread):
     return max(matches, key=lambda r: r[3], default=None)
 
 
+def dispatcher_parent(thread):
+    """Resolve one delegated wt-dispatcher using local, metadata-only Codex RPC."""
+    def request(method, params, number=None):
+        msg = dict(method=method, params=params)
+        if number is not None:
+            msg["id"] = number
+        print(json.dumps(msg), file=server.stdin, flush=True)
+        if number is not None:
+            for line in server.stdout:
+                response = json.loads(line)
+                if isinstance(response, dict) and response.get("id") == number:
+                    return response["result"]
+            raise ValueError("Codex did not return metadata")
+
+    try:
+        with subprocess.Popen(["codex", "app-server", "--stdio"], text=True,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL) as server:
+            timeout = Timer(5, server.kill)
+            timeout.start()
+            try:
+                request("initialize", {"clientInfo": {"name": "cc-stack", "version": "1"}}, 1)
+                request("initialized", {})
+                info = request("thread/read", {"threadId": thread, "includeTurns": False}, 2)["thread"]
+            finally:
+                server.terminate()
+                server.wait()
+                timeout.cancel()
+        parent = info["parentThreadId"]
+        if (info["id"] == thread and info["agentRole"] == "wt-dispatcher"
+                and os.path.realpath(info["cwd"]) == os.path.realpath(os.getcwd())
+                and UUID.fullmatch(parent)):
+            return parent.lower()
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        return None
+
+
+def caller(rows, dispatch=False):
+    """Recover the calling Codex tab when a shared server has no cmux environment."""
+    thread = os.environ.get("CODEX_THREAD_ID", "").lower()
+    if not UUID.fullmatch(thread):
+        return
+    matches = [r for r in rows if r[2] == thread]
+    if not matches and dispatch and rows:
+        thread = dispatcher_parent(thread)
+        matches = [r for r in rows if r[2] == thread]
+    if len(matches) != 1:
+        return
+    cwd, surface, _, _, row = matches[0]
+    workspace = str(row.get("workspaceId") or "").upper()
+    if cwd != os.path.realpath(os.getcwd()) or not UUID.fullmatch(workspace):
+        return
+    if row.get("hookEventName") == "SessionEnd" or any(
+            r[1] == surface and r[2] != thread and r[4].get("hookEventName") != "SessionEnd"
+            for r in rows):
+        return
+    # Never use the focused tab or a short ref as proof of identity.
+    try:
+        result = subprocess.run(["cmux", "identify", "--surface", surface, "--id-format", "both"],
+                                env=dict(os.environ, CMUX_SURFACE_ID=surface, CMUX_WORKSPACE_ID=workspace),
+                                capture_output=True, text=True, timeout=3, check=True)
+        identity = json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return
+    tab = identity.get("caller") if isinstance(identity, dict) else None
+    if (isinstance(tab, dict) and tab.get("surface_type") == "terminal"
+            and str(tab.get("surface_id")).upper() == surface
+            and str(tab.get("workspace_id")).upper() == workspace):
+        print(surface, workspace, sep="\t")
+
+
 def status(row):
     event, state = row.get("hookEventName"), row.get("runtimeStatus")
     if event == "PermissionRequest" or state in ("blocked", "waiting_for_approval"):
@@ -81,6 +154,8 @@ if __name__ == "__main__":
     sessions = list(records())
     if sys.argv[1] == "board":
         board(sessions)
+    elif sys.argv[1] == "caller":
+        caller(sessions, sys.argv[2:] == ["--dispatch"])
     elif sys.argv[1] == "find":
         record = match(sessions, *sys.argv[2:])
         if record:
