@@ -1,0 +1,4 @@
+#!/bin/bash
+set -eu
+base="$(cd "$(dirname "$0")" && pwd -P)"
+exec python3 -I -B "$base/reclaim/client.py" "$@"

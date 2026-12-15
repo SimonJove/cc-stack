@@ -38,11 +38,15 @@ case "$1" in
     echo "$3" > "$HOME/front" ;;
   list-workspaces) echo '* workspace:4 test' ;;
   list-pane-surfaces)
+    if [[ -f "$HOME/deferred" ]]; then
+      mv "$HOME/deferred" "$HOME/front"
+    fi
     if [[ "$*" != *--json* ]]; then cat "$HOME/live"
     elif [[ -f "$HOME/pane" ]]; then cat "$HOME/pane"
     else printf '{"workspace_ref":"workspace:4","pane_ref":"pane:5","surfaces":[{"id":"%s","index":0},{"id":"%s","index":1}]}\n' "$PARENT" "$CHILD"; fi ;;
   reorder-surface)
     [[ "$JUMP" == *move* ]] && echo "$CHILD" > "$HOME/front"
+    [[ "$JUMP" == *delayed* ]] && echo "$CHILD" > "$HOME/deferred"
     if [[ "$4" == --index && -f "$HOME/pane" && ! -f "$HOME/stuck" ]]; then
       python3 - "$HOME/pane" "$3" "$5" <<'PY'
 import json, sys
@@ -369,6 +373,21 @@ esac
         self.dispatch("surface", self.repo, BRIEF, CC_WT_PROVIDER="codex", JUMP="manual")
         self.assertEqual(front.read_text().strip(), PARENT)
         self.assertNotIn("focus-panel", (self.home / "log").read_text())
+
+    def test_deferred_select_after_reorder_keeps_last_viewed_tab(self):
+        self.pane(PARENT, CHILD, SESSION)
+        front = self.home / "front"
+        front.write_text(SESSION)
+        self.dispatch("surface", self.repo, BRIEF, CC_WT_PROVIDER="codex", JUMP="delayed")
+        self.assertEqual(front.read_text().strip().lower(), SESSION)
+        self.assertEqual(self.tabs(), [PARENT, SESSION.upper(), CHILD])
+
+    def test_deferred_select_after_manual_switch_keeps_new_choice(self):
+        self.pane(PARENT, CHILD, SESSION)
+        front = self.home / "front"
+        front.write_text(SESSION)
+        self.dispatch("surface", self.repo, BRIEF, CC_WT_PROVIDER="codex", JUMP="manual delayed")
+        self.assertEqual(front.read_text().strip(), PARENT)
 
     def test_refocus_latest_tab_if_launch_steals_it(self):
         front = self.home / "front"

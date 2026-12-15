@@ -244,6 +244,45 @@ that cmux itself brought back runs with the default provider env; close that tab
 
 ---
 
+### Optional campaign cleanup on macOS
+
+From the **primary checkout**, run `~/.config/cc-stack/cc-reclaim install` once per repository.
+This installs a private user LaunchAgent and runs a read-only health check. A local socket
+starts it on demand. There is no polling, scheduled cleanup, task queue or root access.
+The normal cc-stack installer leaves this feature off. Use the following commands in the
+same checkout, replacing the example campaign and line names.
+
+```bash
+~/.config/cc-stack/cc-reclaim doctor
+~/.config/cc-stack/cc-reclaim plan triage-1214 example-one example-two
+# Stop here. Show the exact branches, tips and archive counts. Ask for approval of this batch.
+~/.config/cc-stack/cc-reclaim apply --confirm <full-digest>
+~/.config/cc-stack/cc-reclaim status <full-digest>
+```
+
+Plan only after the task has reported, run gwt-done, landed through gwt-merge, closed its tab
+and reached origin/main. Refresh the local tracking ref first. The foreground client verifies
+the remote tip before planning and confirming. Run inside cmux. The foreground client
+queries cmux on each worker request, sending only counts and surface UUIDs. The worker
+checks completeness and compares the fresh inventory with the cc-state records each time.
+No change to cmux socket access is needed. The client archives the entire scratchpad including
+reports/SLUG-report.md under scratchpad/campaigns/CAMPAIGN/reports/SLUG, verifies a SHA-256
+manifest and never overwrites existing evidence. Only standard .worktrees/SLUG registrations
+on issue/SLUG or feat/SLUG qualify. Unrecognized local files (including ignored build outputs),
+protected names, submodules, incomplete cmux probes and missing merge records stop cleanup.
+
+The latest plan replaces the previous one and expires after 15 minutes. The full digest binds
+approval to the exact plan. The client and the agent trust the logged-in account. An agent
+must obtain explicit human consent for each batch before passing the digest. Never save a
+blanket allow rule for apply. The worker rechecks the batch and each individual line before
+plain Git worktree removal. Branches, tabs and archive rows are left alone. After interruption,
+check status and the Git registrations before replanning. A partial batch is possible.
+
+Run `cc-reclaim disable` while idle to unload and retire the plist. Rerun install while
+idle for worker updates. Changes to the registration, plist or cc-stack helpers require
+disabling and installing again. Results and backups stay under the user's Library/Application
+Support/cc-stack/reclaim directory. The agent never accepts command strings or target paths.
+
 ## Hierarchical worktrees (A ⊃ {A1,A2,A3})
 
 When a sub-task claude spins off its own worktrees, cc-stack records each
